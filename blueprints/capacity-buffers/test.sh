@@ -8,9 +8,10 @@
 # - karpenter-crd chart at v1.14.0+ (ships the CapacityBuffer CRD)
 # - Environment variables set: CLUSTER_NAME, KARPENTER_NODE_IAM_ROLE_NAME
 # - Scenario 5 only: Kueue v0.21+ with enableAlphaAPIs=true and the
-#   CapacityBufferACC feature gate (skipped in 'all' when Kueue is missing)
+#   CapacityBufferACC feature gate (skipped in 'all' when Kueue is missing).
+#   The same applies to scenario5-partial.
 #
-# Usage: ./test.sh [scenario1|scenario2|scenario3|scenario4|scenario5|all]
+# Usage: ./test.sh [scenario1|scenario2|scenario3|scenario4|scenario5|scenario5-partial|all]
 
 set -e
 
@@ -447,6 +448,29 @@ cleanup_scenario5() {
     sleep 10
 }
 
+# Prints the Workload of a Job, or nothing if Kueue hasn't created it yet
+workload_for_job() {
+    local uid
+    uid=$(kubectl get job "$1" -o jsonpath='{.metadata.uid}' 2>/dev/null || echo "")
+    [ -z "$uid" ] && return 0
+    kubectl get workloads -l kueue.x-k8s.io/job-uid="$uid" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+}
+
+# Prints when the Workload of a Job reserved quota, passed its check, and was admitted
+print_workload_timeline() {
+    local wl
+    wl=$(workload_for_job "$1")
+    [ -z "$wl" ] && return 0
+    log_info "Workload/$wl timeline (lastTransitionTime of each condition):"
+    kubectl get workload "$wl" -o custom-columns='QUOTA_RESERVED:.status.conditions[?(@.type=="QuotaReserved")].lastTransitionTime,CHECK_STATE:.status.admissionChecks[0].state,CHECK_CHANGED:.status.admissionChecks[0].lastTransitionTime,ADMITTED:.status.conditions[?(@.type=="Admitted")].lastTransitionTime' 2>/dev/null || true
+}
+
+# Prints when Karpenter launched, registered, and initialized each NodeClaim
+print_nodeclaim_timeline() {
+    log_info "NodeClaim timeline for '$1' (lastTransitionTime of each condition):"
+    kubectl get nodeclaims -l "$1" -o custom-columns='NAME:.metadata.name,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,CAPACITY:.metadata.labels.karpenter\.sh/capacity-type,CREATED:.metadata.creationTimestamp,LAUNCHED:.status.conditions[?(@.type=="Launched")].lastTransitionTime,REGISTERED:.status.conditions[?(@.type=="Registered")].lastTransitionTime,INITIALIZED:.status.conditions[?(@.type=="Initialized")].lastTransitionTime' 2>/dev/null || true
+}
+
 # Prints the state of the first admission check on the gpu-training Workload
 workload_check_state() {
     kubectl get workloads -l kueue.x-k8s.io/job-uid="$(kubectl get job gpu-training -o jsonpath='{.metadata.uid}' 2>/dev/null)" \
@@ -540,6 +564,7 @@ test_scenario5() {
         return 1
     fi
     log_test "✅ PASSED: Karpenter provisioned the capacity and Kueue admitted the Job"
+    print_workload_timeline "gpu-training"
 
     # Phase 3: the Job runs to completion on the buffered capacity
     log_info "Waiting for the Job to complete..."
@@ -563,6 +588,7 @@ test_scenario5() {
         return 1
     fi
     log_test "✅ PASSED: Both GPU workers ran nvidia-smi on the capacity Kueue waited for"
+    print_nodeclaim_timeline "intent=gpu-capacity-buffer"
 
     local leftover
     leftover=$(kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true --no-headers 2>/dev/null | wc -l | tr -d ' ')
@@ -576,6 +602,239 @@ test_scenario5() {
     kubectl get events --field-selector involvedObject.kind=Workload,reason=Admitted -o jsonpath='{.items[-1:].message}{"\n"}' 2>/dev/null || true
 
     cleanup_scenario5
+    return 0
+}
+
+# ============================================================================
+# SCENARIO 5 (partial capacity): Kueue never admits a GPU job that Karpenter
+# can only partly provide
+# ============================================================================
+PARTIAL_JOB="gpu-training-partial"
+PARTIAL_SELECTOR="intent=gpu-capacity-buffer-capped"
+PARTIAL_TIMEOUT_SECONDS=120   # timeoutSeconds in kueue-partial-capacity.yaml
+TIMEOUT_GPU_NODE_GONE=900
+
+# Converts an RFC 3339 UTC timestamp to epoch seconds (GNU or BSD date)
+to_epoch() {
+    date -u -d "$1" +%s 2>/dev/null || date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null || echo ""
+}
+
+# Waits until nothing matches 'kubectl get <args>'
+wait_until_gone() {
+    local what=$1 timeout=$2
+    shift 2
+    local elapsed=0
+    while [ $elapsed -lt "$timeout" ]; do
+        if [ -z "$(kubectl get "$@" --no-headers --ignore-not-found 2>/dev/null)" ]; then
+            [ $elapsed -gt 0 ] && log_info "$what gone after ${elapsed}s"
+            return 0
+        fi
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+    log_error "$what still present after ${timeout}s"
+    kubectl get "$@" 2>/dev/null || true
+    return 1
+}
+
+cleanup_scenario5_partial() {
+    log_info "Cleaning up Scenario 5 (partial capacity)..."
+    kubectl delete -f kueue-job-partial.yaml --ignore-not-found=true 2>/dev/null || true
+    kubectl delete -f kueue-partial-capacity.yaml --ignore-not-found=true --wait=false 2>/dev/null || true
+    kubectl delete -f /tmp/capacity-buffer-gpu-nodepool-test.yaml --ignore-not-found=true --wait=false 2>/dev/null || true
+    # A NodeClaim left from this test still counts toward the capped NodePool,
+    # and a terminating EC2NodeClass can't launch nodes, so wait for both.
+    wait_until_gone "Capped GPU NodeClaims" "$TIMEOUT_GPU_NODE_GONE" nodeclaims -l "$PARTIAL_SELECTOR" || true
+    wait_until_gone "EC2NodeClass/gpu-capacity-buffer" 120 ec2nodeclass gpu-capacity-buffer || true
+}
+
+# Fails if Kueue admitted the partial Job or the Job created pods
+partial_not_admitted() {
+    local wl=$1 admitted pods
+    admitted=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="Admitted")].status}' 2>/dev/null || echo "")
+    pods=$(kubectl get pods -l job-name="$PARTIAL_JOB" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$admitted" == "True" ] || [ "$pods" -ne 0 ]; then
+        log_error "❌ FAILED: Kueue admitted the partial Job (Admitted='$admitted', pods=$pods)"
+        return 1
+    fi
+    return 0
+}
+
+partial_buffers() {
+    kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o jsonpath='{range .items[?(@.metadata.ownerReferences[0].name=="'"$1"'")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+}
+
+print_partial_status() {
+    local wl=$1
+    kubectl get workload "$wl" -o custom-columns='NAME:.metadata.name,QUOTA:.status.conditions[?(@.type=="QuotaReserved")].status,ADMITTED:.status.conditions[?(@.type=="Admitted")].status,EVICTED:.status.conditions[?(@.type=="Evicted")].reason,CHECK:.status.admissionChecks[0].state,REQUEUE_AT:.status.requeueState.requeueAt' 2>/dev/null || true
+    kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o custom-columns='NAME:.metadata.name,REPLICAS:.status.replicas,PROVISIONING:.status.conditions[?(@.type=="Provisioning")].reason' 2>/dev/null || true
+    kubectl get nodeclaims -l "$PARTIAL_SELECTOR" 2>/dev/null || true
+}
+
+test_scenario5_partial() {
+    log_test "=== SCENARIO 5 (partial capacity): Kueue doesn't admit a GPU job that Karpenter can only partly provide ==="
+
+    if ! kueue_capacity_buffer_available; then
+        log_error "Kueue v0.21+ with enableAlphaAPIs=true and the CapacityBufferACC feature gate is required"
+        return 2
+    fi
+
+    cleanup_scenario5_partial
+
+    log_info "Deploying the GPU EC2NodeClass (gpu-nodepool.yaml) and the capped NodePool and Kueue objects..."
+    sed "s/<<CLUSTER_NAME>>/$CLUSTER_NAME/g; s/<<KARPENTER_NODE_IAM_ROLE_NAME>>/$KARPENTER_NODE_IAM_ROLE_NAME/g" gpu-nodepool.yaml > /tmp/capacity-buffer-gpu-nodepool-test.yaml
+    kubectl apply -f /tmp/capacity-buffer-gpu-nodepool-test.yaml
+    kubectl apply -f kueue-partial-capacity.yaml
+
+    local elapsed=0 active=""
+    while [ $elapsed -lt 60 ]; do
+        active=$(kubectl get clusterqueue gpu-capped-cluster-queue -o jsonpath='{.status.conditions[?(@.type=="Active")].status}' 2>/dev/null || echo "")
+        [ "$active" == "True" ] && break
+        sleep 5
+        elapsed=$((elapsed + 5))
+    done
+    if [ "$active" != "True" ]; then
+        log_error "❌ FAILED: ClusterQueue gpu-capped-cluster-queue did not become Active"
+        cleanup_scenario5_partial
+        return 1
+    fi
+
+    log_info "Submitting the 2-worker GPU Job to the capped queue (the NodePool allows 1 GPU)..."
+    kubectl apply -f kueue-job-partial.yaml
+
+    local wl=""
+    elapsed=0
+    while [ $elapsed -lt 30 ]; do
+        wl=$(workload_for_job "$PARTIAL_JOB")
+        [ -n "$wl" ] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    if [ -z "$wl" ]; then
+        log_error "❌ FAILED: Kueue did not create a Workload for Job/$PARTIAL_JOB"
+        cleanup_scenario5_partial
+        return 1
+    fi
+
+    # Phase 1: quota reserved, check Pending, buffer created, and Karpenter
+    # launches one NodeClaim, the most the NodePool limit allows.
+    log_info "Waiting for the buffer and for Karpenter to launch the one NodeClaim the limit allows..."
+    local state="" buffer="" nodeclaims=0
+    elapsed=0
+    while [ $elapsed -lt 90 ]; do
+        partial_not_admitted "$wl" || { cleanup_scenario5_partial; return 1; }
+        state=$(kubectl get workload "$wl" -o jsonpath='{.status.admissionChecks[0].state}' 2>/dev/null || echo "")
+        buffer=$(partial_buffers "$wl")
+        nodeclaims=$(kubectl get nodeclaims -l "$PARTIAL_SELECTOR" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        [ "$state" == "Pending" ] && [ -n "$buffer" ] && [ "$nodeclaims" -ge 1 ] && break
+        sleep 3
+        elapsed=$((elapsed + 3))
+    done
+    if [ "$state" != "Pending" ] || [ -z "$buffer" ] || [ "$nodeclaims" -lt 1 ]; then
+        log_error "❌ FAILED: expected a Pending check, a buffer, and 1 NodeClaim (state='$state', buffer='$buffer', nodeclaims=$nodeclaims)"
+        print_partial_status "$wl"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    print_partial_status "$wl"
+    log_test "✅ PASSED: Karpenter launched $nodeclaims NodeClaim for the 2-replica buffer and Kueue kept the Job suspended"
+
+    local reserved_at
+    reserved_at=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="QuotaReserved")].lastTransitionTime}' 2>/dev/null)
+
+    # Phase 2: the job stays unadmitted until timeoutSeconds, then Kueue evicts it.
+    log_info "Waiting for timeoutSeconds (${PARTIAL_TIMEOUT_SECONDS}s from quota reservation) to pass..."
+    local evicted="" max_nodeclaims=$nodeclaims
+    elapsed=0
+    while [ $elapsed -lt $((PARTIAL_TIMEOUT_SECONDS + 90)) ]; do
+        partial_not_admitted "$wl" || { cleanup_scenario5_partial; return 1; }
+        nodeclaims=$(kubectl get nodeclaims -l "$PARTIAL_SELECTOR" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        [ "$nodeclaims" -gt "$max_nodeclaims" ] && max_nodeclaims=$nodeclaims
+        evicted=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="Evicted")].reason}' 2>/dev/null || echo "")
+        [ "$evicted" == "AdmissionCheck" ] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    if [ "$evicted" != "AdmissionCheck" ]; then
+        log_error "❌ FAILED: Kueue did not evict the Workload after timeoutSeconds (Evicted reason='$evicted')"
+        print_partial_status "$wl"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    if [ "$max_nodeclaims" -gt 1 ]; then
+        log_error "❌ FAILED: Karpenter launched $max_nodeclaims NodeClaims, the NodePool limit allows 1"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    local evicted_at
+    evicted_at=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="Evicted")].lastTransitionTime}' 2>/dev/null)
+    if ! kubectl get events --field-selector involvedObject.name="$wl",reason=UpdatedAdmissionCheck -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -q "updated state to Retry"; then
+        log_error "❌ FAILED: no event shows the admission check reaching Retry"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    log_test "✅ PASSED: the admission check reached Retry and Kueue evicted the never-admitted Workload"
+
+    # Phase 3: quota released, buffer deleted, workload waiting for its backoff
+    local quota="" requeue_at=""
+    elapsed=0
+    while [ $elapsed -lt 30 ]; do
+        quota=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="QuotaReserved")].status}' 2>/dev/null || echo "")
+        buffer=$(partial_buffers "$wl")
+        requeue_at=$(kubectl get workload "$wl" -o jsonpath='{.status.requeueState.requeueAt}' 2>/dev/null || echo "")
+        [ "$quota" == "False" ] && [ -z "$buffer" ] && [ -n "$requeue_at" ] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    print_partial_status "$wl"
+    if [ "$quota" != "False" ] || [ -n "$buffer" ] || [ -z "$requeue_at" ]; then
+        log_error "❌ FAILED: expected released quota, no buffer, and a requeue time (quota='$quota', buffer='$buffer', requeueAt='$requeue_at')"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    log_test "✅ PASSED: Kueue released the quota, deleted the buffer, and scheduled a requeue at $requeue_at"
+
+    # Phase 4: after the backoff, Kueue reserves quota again and creates a new buffer
+    log_info "Waiting for the backoff to pass and Kueue to retry the Workload..."
+    elapsed=0
+    while [ $elapsed -lt 120 ]; do
+        partial_not_admitted "$wl" || { cleanup_scenario5_partial; return 1; }
+        quota=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="QuotaReserved")].status}' 2>/dev/null || echo "")
+        buffer=$(partial_buffers "$wl")
+        [ "$quota" == "True" ] && [ -n "$buffer" ] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    if [ "$quota" != "True" ] || [ -z "$buffer" ]; then
+        log_error "❌ FAILED: Kueue did not requeue the Workload after the backoff (quota='$quota', buffer='$buffer')"
+        print_partial_status "$wl"
+        cleanup_scenario5_partial
+        return 1
+    fi
+    partial_not_admitted "$wl" || { cleanup_scenario5_partial; return 1; }
+    local requeued_at
+    requeued_at=$(kubectl get workload "$wl" -o jsonpath='{.status.conditions[?(@.type=="QuotaReserved")].lastTransitionTime}' 2>/dev/null)
+    print_partial_status "$wl"
+    log_test "✅ PASSED: Kueue requeued the Workload, reserved quota again, and created a new buffer. The Job was never admitted."
+
+    local t_reserved t_evicted t_requeued
+    t_reserved=$(to_epoch "$reserved_at")
+    t_evicted=$(to_epoch "$evicted_at")
+    t_requeued=$(to_epoch "$requeued_at")
+    if [ -n "$t_reserved" ] && [ -n "$t_evicted" ] && [ -n "$t_requeued" ]; then
+        log_info "Timing: quota reserved $reserved_at, evicted $((t_evicted - t_reserved))s later (timeoutSeconds=$PARTIAL_TIMEOUT_SECONDS), quota reserved again $((t_requeued - t_evicted))s after eviction"
+    fi
+    print_nodeclaim_timeline "$PARTIAL_SELECTOR"
+    log_info "Workload/$wl events:"
+    kubectl get events --field-selector involvedObject.name="$wl" --sort-by=.metadata.creationTimestamp \
+        -o custom-columns='TIME:.metadata.creationTimestamp,REASON:.reason,MESSAGE:.message' 2>/dev/null || true
+
+    cleanup_scenario5_partial
+    if [ -n "$(kubectl get nodeclaims -l "$PARTIAL_SELECTOR" --no-headers 2>/dev/null)" ]; then
+        log_error "❌ FAILED: capped GPU NodeClaims remain after cleanup"
+        return 1
+    fi
+    log_test "✅ PASSED: cleanup removed the capped GPU NodeClaim"
     return 0
 }
 
@@ -604,6 +863,9 @@ main() {
         scenario5)
             test_scenario5 || exit_code=1
             ;;
+        scenario5-partial)
+            test_scenario5_partial || exit_code=1
+            ;;
         all)
             test_scenario1 || exit_code=1
             test_scenario2 || exit_code=1
@@ -617,9 +879,15 @@ main() {
             elif [ $rc -ne 0 ]; then
                 exit_code=1
             fi
+            if [ $rc -ne 2 ]; then
+                # Scenario 5 deletes the shared EC2NodeClass without waiting, and
+                # the partial test can't launch nodes until it's gone.
+                wait_until_gone "EC2NodeClass/gpu-capacity-buffer" "$TIMEOUT_GPU_NODE_GONE" ec2nodeclass gpu-capacity-buffer || true
+                test_scenario5_partial || exit_code=1
+            fi
             ;;
         *)
-            echo "Usage: $0 [scenario1|scenario2|scenario3|scenario4|scenario5|all]"
+            echo "Usage: $0 [scenario1|scenario2|scenario3|scenario4|scenario5|scenario5-partial|all]"
             exit 1
             ;;
     esac

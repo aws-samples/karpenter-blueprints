@@ -483,10 +483,10 @@ The Kueue side works like this:
 
 1. Kueue reserves quota for the job in its `ClusterQueue`. The job stays suspended.
 2. Kueue creates a `PodTemplate` and a `CapacityBuffer`, both named `<workload>-<admission check>-<podset>`. The `PodTemplate` is the job's pod template plus the node labels and tolerations of the `ResourceFlavor` the job was assigned to, and the buffer's `replicas` is the job's pod count.
-3. Karpenter adds nodes for the buffer and sets the buffer's `Provisioning` condition to `True` with reason `FitsExistingCapacity`. Kueue marks the admission check `Ready` and admits the job.
+3. Karpenter launches nodes for the buffer's virtual pods. Once every virtual pod fits on a node that Karpenter has launched, Karpenter sets the buffer's `Provisioning` condition to `True` with reason `FitsExistingCapacity`. Kueue marks the admission check `Ready` and admits the job.
 4. The job's pods start with a `kueue.x-k8s.io/capacity-buffer` scheduling gate. Once all pods of the job exist, Kueue deletes the buffer and removes the gate, so the pods land on the nodes the buffer kept.
 
-If the capacity doesn't arrive within the configured `timeoutSeconds`, Kueue releases the quota, deletes the buffer, and requeues the job with exponential backoff. See the [CapacityBuffer admission check documentation](https://kueue.sigs.k8s.io/docs/concepts/admission_check/capacity_buffer/) for the full list of states.
+If the capacity doesn't arrive within the configured `timeoutSeconds`, Kueue releases the quota, deletes the buffer, and requeues the job with exponential backoff. [Strict gang admission](#strict-gang-admission) explains what Kueue waits for, and [When Karpenter can only provide part of the capacity](#when-karpenter-can-only-provide-part-of-the-capacity) shows the timeout on a live cluster. See the [CapacityBuffer admission check documentation](https://kueue.sigs.k8s.io/docs/concepts/admission_check/capacity_buffer/) for the full list of states.
 
 ### Install Kueue with the CapacityBuffer admission check
 
@@ -633,14 +633,25 @@ job-gpu-training-5a744-gpu-capacity-check-main   2          RequiresNewCapacity
 kubectl get nodeclaims -l intent=gpu-capacity-buffer
 ```
 
-When the new node registers, Karpenter switches the buffer to `FitsExistingCapacity`, the check becomes `Ready`, and Kueue admits the job. Kueue then deletes the buffer, and the job's pods schedule onto the node the buffer was holding:
+Once Karpenter has launched instances with room for both virtual pods, it switches the buffer to `FitsExistingCapacity`, the check becomes `Ready`, and Kueue admits the job. Karpenter doesn't wait for the nodes to register or become `Ready` before it does this. Kueue then deletes the buffer, and the job's pods schedule onto the node the buffer was holding:
 
 ```sh
 kubectl get pods -l job-name=gpu-training -o wide
 kubectl logs -l job-name=gpu-training
 ```
 
-The pods reach `Running` and print `nvidia-smi` output. We tested this blueprint in eu-west-1 with Karpenter v1.14.0, Kueue v0.21.1, and Bottlerocket, starting with no GPU nodes. Across two runs, Kueue admitted the job between 37 and 66 seconds after it reserved quota. In the first run, Karpenter launched one `g4dn.12xlarge` Spot instance for both workers, and the containers started 15 seconds after admission. Kueue holds the reserved quota during that wait, but the job has no pods, so no worker starts on a GPU before the nodes for every worker exist. If the capacity hadn't arrived within `timeoutSeconds`, Kueue would have released the quota for other jobs. `test.sh scenario5` reproduces the run and prints the Kueue `Admitted` event, which reports the wait as "wait time since reservation".
+The pods reach `Running` and print `nvidia-smi` output. In a run in eu-west-1 with Karpenter v1.14.0, Kueue v0.21.1, and Bottlerocket, starting with no GPU nodes, Kueue admitted the job 36 seconds after it reserved quota. Karpenter launched one `g4dn.12xlarge` Spot instance for both workers. The timestamps come from the workload's and the NodeClaim's conditions:
+
+| Time (UTC) | What happened |
+|---|---|
+| 22:43:46 | Kueue reserves quota and creates the buffer |
+| 22:43:50 | Karpenter creates the NodeClaim |
+| 22:43:52 | Karpenter launches the instance |
+| 22:44:21 | The node registers |
+| 22:44:22 | The check becomes `Ready` and Kueue admits the job |
+| 22:44:35 | Karpenter marks the node initialized: `Ready`, with its GPUs allocatable |
+
+Kueue holds the reserved quota during that wait, but the job has no pods, so no worker starts before Karpenter has launched capacity for every worker. `test.sh scenario5` reproduces the run, prints these timestamps, and prints the Kueue `Admitted` event, which reports the wait as "wait time since reservation".
 
 Kueue deletes the buffer once the job's pods exist, so the buffer doesn't stay around for the job's lifetime:
 
@@ -653,16 +664,143 @@ kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true
 
 The [Kueue documentation](https://kueue.sigs.k8s.io/docs/concepts/admission_check/capacity_buffer/#limitations) lists the full set. The ones that matter most with Karpenter are:
 
-* Karpenter can report `FitsExistingCapacity` before the node is `Ready`, so the pods can still wait a few seconds for the node to finish starting. In the test run above, Karpenter reported it as the node registered, and the node became `Ready` 12 seconds after Kueue admitted the job.
+* Karpenter reports `FitsExistingCapacity` once it has launched instances with room for every virtual pod, before those nodes register or become `Ready`. The job's pods can still wait for their nodes to finish starting. In the run above, the node was initialized 13 seconds after Kueue admitted the job.
+* Karpenter updates a buffer's `Provisioning` condition only during a provisioning pass. Its CapacityBuffer controller starts a pass for each buffer every 30 seconds, and pending pods in the cluster start more, so admission can trail the launch by about 30 seconds. In the run above, the check became `Ready` 30 seconds after the instance launched. That was also 1 second after the node registered, but Karpenter doesn't wait for registration.
+* Once the check is `Ready`, Kueue doesn't look at the buffers again. If a launched node fails after admission, Kueue's `waitForPodsReady` timeout (30 minutes by default) is what evicts the job. [Strict gang admission](#strict-gang-admission) covers this case.
 * After Kueue deletes the buffer, nothing protects the node until the job's pods are bound to it. Set the `NodePool`'s `consolidateAfter` to cover that window. `gpu-nodepool.yaml` uses `1m`.
-* Karpenter doesn't report whether missing capacity is temporarily unavailable or can't be provisioned at all. A job whose capacity never arrives waits until `timeoutSeconds`, then gets requeued.
+* Karpenter doesn't report whether missing capacity is temporarily unavailable or can't be provisioned at all. A job whose capacity never arrives waits the full `timeoutSeconds` on every attempt, and the nodes Karpenter could launch run and bill during that wait. [When Karpenter can only provide part of the capacity](#when-karpenter-can-only-provide-part-of-the-capacity) shows this.
 * Kueue's `ProvisioningRequest` admission check, which does the same job for Cluster Autoscaler, doesn't work with Karpenter. Use the CapacityBuffer admission check instead. MultiKueue, elastic jobs, DRA, and PVCs aren't supported yet.
 
 </details>
 
+### Strict gang admission
+
+Kueue admits the job only when Karpenter has capacity for every pod of the job. Two rules give this behavior:
+
+* Karpenter sets a buffer to `FitsExistingCapacity` only when every replica of the buffer fits on nodes it already has. If any replica needs a new NodeClaim, or Karpenter can't schedule it at all, the buffer reports `RequiresNewCapacity`.
+* Kueue marks the check `Ready` only when the buffer of every PodSet in the job reports `FitsExistingCapacity`.
+
+The nodes Karpenter "already has" include instances that it launched but that haven't joined the cluster yet. Karpenter adds a NodeClaim to its view of the cluster as soon as the NodeClaim has a provider ID, which happens at launch. Until the node is initialized, Karpenter uses the allocatable resources it predicts for the instance type, and that prediction already lists `nvidia.com/gpu`. So `FitsExistingCapacity` means every virtual pod fits on a launched instance. It doesn't mean the nodes are `Ready` or that the device plugin has registered the GPUs.
+
+Strict gang admission isn't atomic provisioning. Karpenter launches each NodeClaim on its own (see [kubernetes-sigs/karpenter#3138](https://github.com/kubernetes-sigs/karpenter/issues/3138)), so it can't launch all of a job's nodes or none of them. When Karpenter gets only part of the capacity, for example because a `NodePool` limit is reached or EC2 has no capacity for the remaining instance types, the following happens:
+
+* The nodes Karpenter could launch run and bill while the job waits. The job has no pods yet, so nothing uses them.
+* Karpenter has no way to tell Kueue that the rest can't be provisioned. Kueue waits the full `timeoutSeconds` on every attempt, even for a job that can never fit.
+* After `timeoutSeconds`, the check goes to `Retry`. Kueue evicts the workload, releases the quota, deletes the buffer, and requeues the workload with backoff. The nodes Karpenter launched are now empty, and Karpenter consolidates them after `consolidateAfter`, unless the next attempt's buffer claims them first.
+
+Once the check is `Ready`, Kueue doesn't check the buffers again. If a launched node fails after admission, for example because it never registers or its GPUs never become allocatable, the job is already admitted and its pods stay `Pending`. Kueue's `waitForPodsReady` is the backstop for that case. In Kueue v0.21 it's enabled by default with a 30 minute timeout, and it evicts and requeues a workload whose pods aren't ready within that time.
+
+### When Karpenter can only provide part of the capacity
+
+This part shows a GPU job that Karpenter can provide only part of the capacity for. `kueue-partial-capacity.yaml` adds a second GPU `NodePool`, `gpu-capacity-buffer-capped`, and its own Kueue `ResourceFlavor`, `ClusterQueue`, `LocalQueue`, `AdmissionCheck`, and `CapacityBufferConfig`. The objects from the first part of this scenario don't change. The `NodePool`'s `limits` allow 1 GPU in total, and its requirements allow only single-GPU `g` instances:
+
+```yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-capacity-buffer-capped
+spec:
+  limits:
+    nvidia.com/gpu: 1
+  template:
+    metadata:
+      labels:
+        intent: gpu-capacity-buffer-capped
+    spec:
+      requirements:
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["g"]
+        - key: karpenter.k8s.aws/instance-gpu-count
+          operator: In
+          values: ["1"]
+      ...
+```
+
+A `NodePool` limit is the simplest way to make Karpenter provide only part of a job's capacity on demand. It caps the cost of the demonstration at one small GPU instance. The `CapacityBufferConfig` uses a 120 second timeout and a 30 second backoff, so the whole cycle takes a few minutes:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: gpu-capped-capacity-config
+spec:
+  managedResources:
+    - nvidia.com/gpu
+  timeoutSeconds: 120
+  retryStrategy:
+    backoffBaseSeconds: 30
+    backoffMaxSeconds: 300
+```
+
+`kueue-job-partial.yaml` is a 2-worker Job with 1 GPU per worker, submitted to `gpu-capped-queue`. The `ClusterQueue` has quota for both workers, so only the capacity check holds the job. The capped `NodePool` uses the `EC2NodeClass` from `gpu-nodepool.yaml`, so apply that file first if you cleaned it up:
+
+```sh
+kubectl apply -f gpu-nodepool.yaml
+kubectl apply -f kueue-partial-capacity.yaml
+kubectl apply -f kueue-job-partial.yaml
+```
+
+Check the workload, the buffer, and the NodeClaims:
+
+```sh
+kubectl get workloads -o custom-columns='NAME:.metadata.name,QUOTA:.status.conditions[?(@.type=="QuotaReserved")].status,ADMITTED:.status.conditions[?(@.type=="Admitted")].status,EVICTED:.status.conditions[?(@.type=="Evicted")].reason,CHECK:.status.admissionChecks[0].state,REQUEUE_AT:.status.requeueState.requeueAt'
+kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o custom-columns='NAME:.metadata.name,REPLICAS:.status.replicas,PROVISIONING:.status.conditions[?(@.type=="Provisioning")].reason'
+kubectl get nodeclaims -l intent=gpu-capacity-buffer-capped
+```
+
+A few seconds after Karpenter launches the first node, the output looks like this. Kueue reserved quota and created a buffer with 2 replicas, and Karpenter launched one `g4dn.xlarge`:
+
+```console
+NAME                             QUOTA   ADMITTED   EVICTED   CHECK     REQUEUE_AT
+job-gpu-training-partial-7d261   True    False      <none>    Pending   <none>
+NAME                                                            REPLICAS   PROVISIONING
+job-gpu-training-partial-7d261-gpu-capped-capacity-check-main   2          RequiresNewCapacity
+NAME                               TYPE          CAPACITY   ZONE         NODE   READY     AGE
+gpu-capacity-buffer-capped-9994f   g4dn.xlarge   spot       eu-west-1a          Unknown   8s
+```
+
+Karpenter can't launch a node for the second virtual pod. Its logs show the `NodePool` limit as the reason:
+
+```console
+all available instance types exceed limits for nodepool (NodePool=gpu-capacity-buffer-capped)
+```
+
+The buffer stays at `RequiresNewCapacity`, so the check stays `Pending` and the Job has no pods. When `timeoutSeconds` passes, the check goes to `Retry` and Kueue evicts the workload. The workload has no quota and no buffer, and it waits for its backoff to end. Kueue resets the check to `Pending` as part of the eviction, so the `Retry` state shows up in the workload's events rather than in its status. The node Karpenter launched is still there, now holding nothing:
+
+```console
+NAME                             QUOTA   ADMITTED   EVICTED          CHECK     REQUEUE_AT
+job-gpu-training-partial-7d261   False   False      AdmissionCheck   Pending   2026-12-10T22:35:57Z
+NAME   REPLICAS   PROVISIONING
+NAME                               TYPE          CAPACITY   ZONE         NODE                                       READY   AGE
+gpu-capacity-buffer-capped-9994f   g4dn.xlarge   spot       eu-west-1a   ip-10-0-15-93.eu-west-1.compute.internal   True    96s
+```
+
+The workload's events show the whole cycle:
+
+```sh
+kubectl get events --field-selector involvedObject.name=<workload name> --sort-by=.metadata.creationTimestamp -o custom-columns='TIME:.metadata.creationTimestamp,REASON:.reason,MESSAGE:.message'
+```
+
+```console
+TIME                   REASON                       MESSAGE
+2026-12-10T22:33:27Z   QuotaReserved                Quota reserved in ClusterQueue gpu-capped-cluster-queue, wait time since queued was 1s
+2026-12-10T22:33:27Z   CapacityBufferCreated        Created CapacityBuffer: "job-gpu-training-partial-7d261-gpu-capped-capacity-check-main"
+2026-12-10T22:33:27Z   UpdatedAdmissionCheck        Admission check gpu-capped-capacity-check updated state to Pending with message: waiting for CapacityBuffers to fit existing capacity
+2026-12-10T22:35:27Z   UpdatedAdmissionCheck        Admission check gpu-capped-capacity-check updated state to Retry with message: CapacityBuffers did not fit existing capacity within 120s
+2026-12-10T22:35:27Z   EvictedDueToAdmissionCheck   Evicted due to AdmissionCheck in Retry state: "gpu-capped-capacity-check" (CapacityBuffers did not fit existing capacity within 120s)
+2026-12-10T22:35:57Z   QuotaReserved                Quota reserved in ClusterQueue gpu-capped-cluster-queue, wait time since queued was 0s
+2026-12-10T22:35:57Z   CapacityBufferCreated        Created CapacityBuffer: "job-gpu-training-partial-7d261-gpu-capped-capacity-check-main"
+2026-12-10T22:35:57Z   UpdatedAdmissionCheck        Admission check gpu-capped-capacity-check updated state to Pending with message: waiting for CapacityBuffers to fit existing capacity
+```
+
+In this run (eu-west-1, Karpenter v1.14.0, Kueue v0.21.1, Bottlerocket), Kueue evicted the workload 120 seconds after it reserved quota and reserved quota again 30 seconds later. Karpenter created the NodeClaim 35 seconds after the quota reservation, because the test creates the `NodePool` just before the job and Karpenter skips a new `NodePool` until it's ready. The node was initialized, with its GPU allocatable, 73 seconds after the quota reservation, and it sat idle until the end of the test. On the second attempt, Kueue's new buffer reported `RequiresNewCapacity` again, so the job keeps cycling through timeout and backoff until you delete it or raise the limit. `./test.sh scenario5-partial` reproduces this run, prints this output and these timestamps, and fails if Kueue ever admits the job or creates its pods.
+
 ### Cleanup Scenario 5
 
 ```sh
+kubectl delete -f kueue-job-partial.yaml
+kubectl delete -f kueue-partial-capacity.yaml
 kubectl delete -f kueue-job.yaml
 kubectl delete -f kueue-setup.yaml
 kubectl delete -f gpu-nodepool.yaml
@@ -685,7 +823,7 @@ helm uninstall kueue --namespace kueue-system
 5. `scalableRef` and `percentage` track current workload size, not a forecast. For predictive or forecast-driven pre-provisioning, drive `replicas` directly through `podTemplateRef`.
 6. Cap GPU (or any expensive) buffers with `spec.limits`. Otherwise a buffer can hold indefinitely warm, indefinitely billed capacity.
 7. A buffer only pre-warms what's node-level: the OS, drivers, and device plugins. Image pulls and model weights are workload-level and only happen once a real pod lands. Close that gap on the same `EC2NodeClass`, choosing a strategy for your workload from the [AI on EKS container startup guide](https://awslabs.github.io/ai-on-eks/docs/guidance/container-startup-time).
-8. Quota isn't capacity. With Kueue's CapacityBuffer admission check, Kueue creates a buffer for each job and starts the job only after Karpenter reports the buffer fits. Workers don't sit on GPUs waiting for the rest of the job's nodes, and `timeoutSeconds` releases the quota when the capacity never arrives.
+8. Quota isn't capacity. With Kueue's CapacityBuffer admission check, Kueue creates a buffer for each job and starts the job only after Karpenter reports the buffer fits. Admission is strict gang: no worker starts until Karpenter has launched capacity for every worker. Provisioning isn't atomic, so nodes Karpenter could launch run and bill while a job that can't fully fit waits, and `timeoutSeconds` releases the quota and the buffer when the rest never arrives.
 9. This is alpha and not supported on EKS Auto Mode. Treat it as a pattern to evaluate, not yet a default for production, without validating your alpha-API risk tolerance.
 
 ## Full Cleanup

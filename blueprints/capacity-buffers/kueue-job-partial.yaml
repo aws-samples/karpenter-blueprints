@@ -1,0 +1,30 @@
+# A 2-worker GPU Job for the gpu-capped-queue. The capped NodePool in
+# kueue-partial-capacity.yaml has room for only one of the workers, so Kueue
+# never admits this Job and never creates its pods.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-training-partial
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: gpu-capped-queue
+spec:
+  parallelism: 2
+  completions: 2
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+          command: ["sh", "-c", "nvidia-smi && sleep 60"]
+          resources:
+            # Set requests.nvidia.com/gpu explicitly, as in kueue-job.yaml.
+            requests:
+              cpu: "1"
+              memory: "4Gi"
+              nvidia.com/gpu: 1
+            limits:
+              memory: "4Gi"
+              nvidia.com/gpu: 1
