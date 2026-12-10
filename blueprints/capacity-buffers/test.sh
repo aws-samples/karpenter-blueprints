@@ -7,8 +7,10 @@
 # - Karpenter v1.14.0+ installed with the CapacityBuffer feature gate enabled
 # - karpenter-crd chart at v1.14.0+ (ships the CapacityBuffer CRD)
 # - Environment variables set: CLUSTER_NAME, KARPENTER_NODE_IAM_ROLE_NAME
+# - Scenario 5 only: Kueue v0.21+ with enableAlphaAPIs=true and the
+#   CapacityBufferACC feature gate (skipped in 'all' when Kueue is missing)
 #
-# Usage: ./test.sh [scenario1|scenario2|scenario3|scenario4|all]
+# Usage: ./test.sh [scenario1|scenario2|scenario3|scenario4|scenario5|all]
 
 set -e
 
@@ -426,6 +428,158 @@ test_scenario4() {
 }
 
 # ============================================================================
+# SCENARIO 5: Kueue admits GPU jobs only after Karpenter has the capacity
+# ============================================================================
+
+# Returns 0 if Kueue's CapacityBuffer admission check can run on this cluster
+kueue_capacity_buffer_available() {
+    kubectl get crd capacitybufferconfigs.kueue.x-k8s.io &> /dev/null || return 1
+    local args
+    args=$(kubectl -n kueue-system get deployment kueue-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || echo "")
+    [[ "$args" == *"CapacityBufferACC=true"* ]]
+}
+
+cleanup_scenario5() {
+    log_info "Cleaning up Scenario 5..."
+    kubectl delete -f kueue-job.yaml --ignore-not-found=true 2>/dev/null || true
+    kubectl delete -f kueue-setup.yaml --ignore-not-found=true 2>/dev/null || true
+    kubectl delete -f /tmp/capacity-buffer-gpu-nodepool-test.yaml --ignore-not-found=true --wait=false 2>/dev/null || true
+    sleep 10
+}
+
+# Prints the state of the first admission check on the gpu-training Workload
+workload_check_state() {
+    kubectl get workloads -l kueue.x-k8s.io/job-uid="$(kubectl get job gpu-training -o jsonpath='{.metadata.uid}' 2>/dev/null)" \
+        -o jsonpath='{.items[0].status.admissionChecks[0].state}' 2>/dev/null || echo ""
+}
+
+test_scenario5() {
+    log_test "=== SCENARIO 5: Kueue admits GPU jobs only after Karpenter has the capacity ==="
+
+    if ! kueue_capacity_buffer_available; then
+        log_error "Kueue v0.21+ with enableAlphaAPIs=true and the CapacityBufferACC feature gate is required"
+        log_info "See the 'Install Kueue with the CapacityBuffer admission check' step in the README"
+        return 2
+    fi
+
+    cleanup_scenario5
+
+    log_info "Deploying GPU NodePool/EC2NodeClass (shared with Scenario 3)..."
+    sed "s/<<CLUSTER_NAME>>/$CLUSTER_NAME/g; s/<<KARPENTER_NODE_IAM_ROLE_NAME>>/$KARPENTER_NODE_IAM_ROLE_NAME/g" gpu-nodepool.yaml > /tmp/capacity-buffer-gpu-nodepool-test.yaml
+    kubectl apply -f /tmp/capacity-buffer-gpu-nodepool-test.yaml
+
+    log_info "Deploying Kueue ResourceFlavor, ClusterQueue, LocalQueue, AdmissionCheck, CapacityBufferConfig..."
+    kubectl apply -f kueue-setup.yaml
+
+    local elapsed=0 active=""
+    while [ $elapsed -lt 60 ]; do
+        active=$(kubectl get clusterqueue gpu-cluster-queue -o jsonpath='{.status.conditions[?(@.type=="Active")].status}' 2>/dev/null || echo "")
+        [ "$active" == "True" ] && break
+        sleep 5
+        elapsed=$((elapsed + 5))
+    done
+    if [ "$active" != "True" ]; then
+        log_error "❌ FAILED: ClusterQueue gpu-cluster-queue did not become Active"
+        kubectl get clusterqueue gpu-cluster-queue -o yaml 2>/dev/null || true
+        cleanup_scenario5
+        return 1
+    fi
+    log_test "✅ PASSED: ClusterQueue is Active with the CapacityBuffer admission check"
+
+    local gpu_nodes_before
+    gpu_nodes_before=$(kubectl get nodes -l intent=gpu-capacity-buffer --no-headers 2>/dev/null | wc -l | tr -d ' ')
+
+    log_info "Submitting the 2-worker GPU Job to Kueue..."
+    kubectl apply -f kueue-job.yaml
+
+    # Phase 1: quota reserved, check Pending, a Kueue-owned CapacityBuffer exists,
+    # and the Job has no pods yet. Only observable when no GPU node exists yet.
+    if [ "$gpu_nodes_before" -eq 0 ]; then
+        log_info "Waiting for Kueue to create a CapacityBuffer while the check is Pending..."
+        local buffer="" state=""
+        elapsed=0
+        while [ $elapsed -lt 60 ]; do
+            buffer=$(kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+            state=$(workload_check_state)
+            [ -n "$buffer" ] && [ "$state" == "Pending" ] && break
+            sleep 3
+            elapsed=$((elapsed + 3))
+        done
+        if [ -z "$buffer" ] || [ "$state" != "Pending" ]; then
+            log_error "❌ FAILED: expected a Kueue-managed CapacityBuffer and a Pending check (buffer='$buffer', state='$state')"
+            cleanup_scenario5
+            return 1
+        fi
+        local pods
+        pods=$(kubectl get pods -l job-name=gpu-training --no-headers 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$pods" -ne 0 ]; then
+            log_error "❌ FAILED: Job created $pods pod(s) before the admission check was Ready"
+            cleanup_scenario5
+            return 1
+        fi
+        log_test "✅ PASSED: Kueue created CapacityBuffer/$buffer and held the Job (no pods) while capacity was missing"
+    else
+        log_warn "A GPU node already exists, so the Pending phase may be skipped. Skipping the Pending assertions."
+    fi
+
+    # Phase 2: Karpenter reports FitsExistingCapacity and Kueue admits the Job
+    log_info "Waiting for the admission check to become Ready (GPU nodes can take a few minutes)..."
+    elapsed=0
+    while [ $elapsed -lt "$TIMEOUT_GPU_NODE_READY" ]; do
+        state=$(workload_check_state)
+        [ "$state" == "Ready" ] && break
+        sleep 10
+        elapsed=$((elapsed + 10))
+        echo -n "."
+    done
+    echo ""
+    if [ "$state" != "Ready" ]; then
+        log_error "❌ FAILED: admission check did not become Ready (state='$state')"
+        kubectl get workloads -o yaml 2>/dev/null | tail -40 || true
+        cleanup_scenario5
+        return 1
+    fi
+    log_test "✅ PASSED: Karpenter provisioned the capacity and Kueue admitted the Job"
+
+    # Phase 3: the Job runs to completion on the buffered capacity
+    log_info "Waiting for the Job to complete..."
+    local succeeded=""
+    elapsed=0
+    while [ $elapsed -lt 240 ]; do
+        succeeded=$(kubectl get job gpu-training -o jsonpath='{.status.succeeded}' 2>/dev/null || echo "")
+        [ "$succeeded" == "2" ] && break
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+    if [ "$succeeded" != "2" ]; then
+        log_error "❌ FAILED: Job gpu-training did not complete (succeeded='$succeeded')"
+        kubectl get pods -l job-name=gpu-training -o wide 2>/dev/null || true
+        cleanup_scenario5
+        return 1
+    fi
+    if ! kubectl logs -l job-name=gpu-training --tail=-1 2>/dev/null | grep -q "NVIDIA-SMI"; then
+        log_error "❌ FAILED: Job pods did not print nvidia-smi output"
+        cleanup_scenario5
+        return 1
+    fi
+    log_test "✅ PASSED: Both GPU workers ran nvidia-smi on the capacity Kueue waited for"
+
+    local leftover
+    leftover=$(kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$leftover" -ne 0 ]; then
+        log_error "❌ FAILED: Kueue left $leftover CapacityBuffer(s) behind after the Job's pods were created"
+        cleanup_scenario5
+        return 1
+    fi
+    log_test "✅ PASSED: Kueue deleted the CapacityBuffer once the Job's pods existed"
+
+    kubectl get events --field-selector involvedObject.kind=Workload,reason=Admitted -o jsonpath='{.items[-1:].message}{"\n"}' 2>/dev/null || true
+
+    cleanup_scenario5
+    return 0
+}
+
+# ============================================================================
 # MAIN
 # ============================================================================
 main() {
@@ -447,14 +601,25 @@ main() {
         scenario4)
             test_scenario4 || exit_code=1
             ;;
+        scenario5)
+            test_scenario5 || exit_code=1
+            ;;
         all)
             test_scenario1 || exit_code=1
             test_scenario2 || exit_code=1
             test_scenario3 || exit_code=1
             test_scenario4 || exit_code=1
+            # Scenario 5 needs Kueue. Skip it, rather than fail, when Kueue isn't installed.
+            local rc=0
+            test_scenario5 || rc=$?
+            if [ $rc -eq 2 ]; then
+                log_warn "Skipped Scenario 5: Kueue with the CapacityBuffer admission check is not installed"
+            elif [ $rc -ne 0 ]; then
+                exit_code=1
+            fi
             ;;
         *)
-            echo "Usage: $0 [scenario1|scenario2|scenario3|scenario4|all]"
+            echo "Usage: $0 [scenario1|scenario2|scenario3|scenario4|scenario5|all]"
             exit 1
             ;;
     esac
