@@ -1,0 +1,34 @@
+# Baseline queue for ./test.sh scenario5-baseline: the gpu-capped-cluster-queue
+# from kueue-partial-capacity.yaml without the CapacityBuffer admission check.
+# Apply gpu-nodepool.yaml and kueue-partial-capacity.yaml first: this queue
+# uses their capped NodePool (1 GPU in total) through the
+# gpu-capacity-buffer-capped ResourceFlavor.
+#
+# With no admission check, Kueue admits a Job as soon as quota is free, so the
+# 2-worker Job in kueue-job-baseline.yaml gets its pods even though Karpenter
+# can launch a node for only one of them.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: gpu-baseline-cluster-queue
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: gpu-capacity-buffer-capped
+          resources:
+            - name: "cpu"
+              nominalQuota: 4
+            - name: "memory"
+              nominalQuota: 16Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 2
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  namespace: default
+  name: gpu-baseline-queue
+spec:
+  clusterQueue: gpu-baseline-cluster-queue

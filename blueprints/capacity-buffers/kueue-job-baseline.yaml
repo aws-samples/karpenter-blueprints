@@ -1,0 +1,38 @@
+# The kueue-job-partial.yaml Job submitted to gpu-baseline-queue, which has no
+# admission check. The capped NodePool has room for one of the two workers.
+#
+# Differences from kueue-job-partial.yaml:
+# - name and queue label
+# - each worker sleeps for 60 minutes instead of 60 seconds. A distributed
+#   training worker waits for its peers instead of exiting, and a worker that
+#   exits after 60 seconds would free its GPU for the other worker, so the two
+#   would run one after the other on the single node. The longer sleep keeps
+#   the first worker on the GPU past Kueue's 30-minute waitForPodsReady
+#   timeout.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-training-baseline
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: gpu-baseline-queue
+spec:
+  parallelism: 2
+  completions: 2
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+          command: ["sh", "-c", "nvidia-smi && sleep 3600"]
+          resources:
+            # Set requests.nvidia.com/gpu explicitly, as in kueue-job.yaml.
+            requests:
+              cpu: "1"
+              memory: "4Gi"
+              nvidia.com/gpu: 1
+            limits:
+              memory: "4Gi"
+              nvidia.com/gpu: 1

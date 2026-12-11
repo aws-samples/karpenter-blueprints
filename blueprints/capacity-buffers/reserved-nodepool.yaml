@@ -1,0 +1,71 @@
+# CPU stand-in for gpu-nodepool.yaml, used by ./test.sh scenario5-reserved and
+# scenario5-reserved-overflow. The NodePool launches nodes only into one
+# targeted On-Demand Capacity Reservation (ODCR) for 2 x c7i.xlarge, so the
+# reservation is the only capacity Karpenter can use.
+#
+# Differences from gpu-nodepool.yaml and kueue-partial-capacity.yaml:
+# - instance type: c7i.xlarge (4 vCPU, 8 GiB, no GPU) instead of g/p instances
+# - capacity type: reserved only, instead of on-demand and spot
+# - the EC2NodeClass selects one capacity reservation by ID
+# - taint: reserved-training:NoSchedule instead of nvidia.com/gpu:NoSchedule
+# - limits: CPU and memory only, no nvidia.com/gpu
+# - the AMI is the same alias (bottlerocket@latest); Karpenter picks the
+#   non-accelerated variant for c7i
+#
+# test.sh replaces <<CAPACITY_RESERVATION_ID>>, <<CLUSTER_NAME>>, and
+# <<KARPENTER_NODE_IAM_ROLE_NAME>> before applying this file.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: capacity-buffer-reserved
+spec:
+  # Room for 4 nodes, more than the reservation holds, so the reservation is
+  # the limit in scenario5-reserved-overflow, not the NodePool.
+  limits:
+    cpu: 16
+    memory: 64Gi
+  template:
+    metadata:
+      labels:
+        intent: capacity-buffer-reserved
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        name: capacity-buffer-reserved
+        kind: EC2NodeClass
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["reserved"]
+        - key: karpenter.k8s.aws/capacity-reservation-id
+          operator: In
+          values: ["<<CAPACITY_RESERVATION_ID>>"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["c7i.xlarge"]
+      taints:
+        - key: reserved-training
+          effect: NoSchedule
+      expireAfter: 720h
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: capacity-buffer-reserved
+spec:
+  amiSelectorTerms:
+  - alias: bottlerocket@latest
+  role: "<<KARPENTER_NODE_IAM_ROLE_NAME>>"
+  securityGroupSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: <<CLUSTER_NAME>>
+  subnetSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: <<CLUSTER_NAME>>
+  # Selects only the reservation test.sh was given. Selecting by ID, rather
+  # than by tags, means no other reservation in the account can match.
+  capacityReservationSelectorTerms:
+  - id: <<CAPACITY_RESERVATION_ID>>
