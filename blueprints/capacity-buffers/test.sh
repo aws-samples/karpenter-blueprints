@@ -1100,6 +1100,7 @@ RESERVED_END_HOURS=8
 RESERVED_TIMEOUT_SECONDS=180                  # timeoutSeconds in kueue-reserved-setup.yaml
 RESERVED_BACKOFF_SECONDS=240                  # backoffBaseSeconds in kueue-reserved-setup.yaml
 RESERVED_OBSERVE_AFTER_REQUEUE=120
+RESERVED_CONSOLIDATION_WATCH=360              # after the overflow Job is deleted
 RESERVED_JOB="reserved-training"
 RESERVED_OVERFLOW_JOB="reserved-training-overflow"
 TIMEOUT_CPU_NODE_GONE=600
@@ -1368,6 +1369,14 @@ print_admission_gap() {
     return 0
 }
 
+# Prints when Karpenter's event says a Workload's buffer reached
+# FitsExistingCapacity, or nothing
+buffer_fits_event_time() {
+    kubectl get events --field-selector involvedObject.kind=CapacityBuffer,reason=Provisioning \
+        -o jsonpath='{range .items[*]}{.involvedObject.name} {.metadata.creationTimestamp} {.message}{"\n"}{end}' 2>/dev/null \
+        | grep "^$1-" | grep FitsExistingCapacity | head -1 | awk '{print $2}' || true
+}
+
 # Shared start of both reserved scenarios
 prepare_reserved() {
     if ! kueue_capacity_buffer_available; then
@@ -1455,7 +1464,14 @@ test_scenario5_reserved() {
     fi
     log_test "✅ PASSED: Kueue admitted the Job and both workers run. No pod existed before admission."
     if [ -z "$fits_at" ]; then
-        log_warn "The poll never saw the buffer at FitsExistingCapacity before Kueue deleted it; the AdmissionCheck line in the timeline shows when the check went Ready"
+        # Kueue deletes the buffer right after admission, so the poll can miss
+        # the condition. Karpenter records the transition as an event.
+        fits_at=$(buffer_fits_event_time "$wl")
+        if [ -n "$fits_at" ]; then
+            log_info "The poll missed the buffer at FitsExistingCapacity; the CapacityBuffer Provisioning event shows it at $fits_at"
+        else
+            log_warn "Neither the poll nor the events show the buffer at FitsExistingCapacity; the AdmissionCheck line in the timeline shows when the check went Ready"
+        fi
     fi
 
     local fits_line=""
@@ -1508,6 +1524,7 @@ OVERFLOW_SEEN=""            # NodeClaim names
 OVERFLOW_GONE=""            # NodeClaims that have disappeared
 OVERFLOW_DELETING=""        # NodeClaims seen with a deletionTimestamp
 OVERFLOW_BUFFERS=""         # Kueue buffer names
+OVERFLOW_BUFFERS_NOW=""     # Kueue buffers that exist at the last poll
 OVERFLOW_REASONS=""         # buffer Provisioning reasons, in order of change
 OVERFLOW_MAX_NODECLAIMS=0
 OVERFLOW_PODS_EVER=0
@@ -1544,12 +1561,27 @@ track_overflow() {
             *) OVERFLOW_DELETING="$OVERFLOW_DELETING $n"; log_info "NodeClaim $n deletionTimestamp ${entry#*=}" ;;
         esac
     done
-    for buffer in $(kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o jsonpath='{range .items[?(@.metadata.ownerReferences[0].name=="'"$wl"'")]}{.metadata.name} {end}' 2>/dev/null || true); do
+    # Kueue reuses the buffer name on each attempt, so log every appearance
+    # and disappearance, not only new names
+    local buffers_now
+    buffers_now=$(kubectl get capacitybuffers -l kueue.x-k8s.io/managed=true -o jsonpath='{range .items[?(@.metadata.ownerReferences[0].name=="'"$wl"'")]}{.metadata.name} {end}' 2>/dev/null || true)
+    for buffer in $buffers_now; do
         case " $OVERFLOW_BUFFERS " in
             *" $buffer "*) ;;
-            *) OVERFLOW_BUFFERS="$OVERFLOW_BUFFERS $buffer"; log_info "[$(now_utc)] Kueue created CapacityBuffer/$buffer" ;;
+            *) OVERFLOW_BUFFERS="$OVERFLOW_BUFFERS $buffer" ;;
+        esac
+        case " $OVERFLOW_BUFFERS_NOW " in
+            *" $buffer "*) ;;
+            *) log_info "[$(now_utc)] CapacityBuffer/$buffer exists (Kueue created it)" ;;
         esac
     done
+    for buffer in $OVERFLOW_BUFFERS_NOW; do
+        case " $buffers_now " in
+            *" $buffer "*) ;;
+            *) log_info "[$(now_utc)] CapacityBuffer/$buffer is gone (Kueue deleted it)" ;;
+        esac
+    done
+    OVERFLOW_BUFFERS_NOW=$buffers_now
     reason=$(wl_buffer_provisioning "$wl")
     reason=${reason%% *}
     last=${OVERFLOW_REASONS##* }
@@ -1593,7 +1625,7 @@ test_scenario5_reserved_overflow() {
         return $rc
     fi
 
-    OVERFLOW_SEEN=""; OVERFLOW_GONE=""; OVERFLOW_DELETING=""; OVERFLOW_BUFFERS=""; OVERFLOW_REASONS=""
+    OVERFLOW_SEEN=""; OVERFLOW_GONE=""; OVERFLOW_DELETING=""; OVERFLOW_BUFFERS=""; OVERFLOW_BUFFERS_NOW=""; OVERFLOW_REASONS=""
     OVERFLOW_MAX_NODECLAIMS=0; OVERFLOW_PODS_EVER=0; OVERFLOW_ADMITTED_EVER=""
 
     local started_at
@@ -1655,7 +1687,33 @@ test_scenario5_reserved_overflow() {
     print_nodeclaim_timeline "$RESERVED_SELECTOR"
     check_nodeclaims_in_reservation || log_warn "OBSERVED: a NodeClaim is not in reservation $CAPACITY_RESERVATION_ID"
 
-    log_info "Timing: first quota reservation ${quota_at:-unknown}, eviction $evicted_at, second quota reservation ${requeued_at:-none}"
+    # Phase 4: give up on the gang. Deleting the Job makes Kueue delete the
+    # Workload and its buffer, which leaves the reserved nodes empty. Watch
+    # whether Karpenter consolidates them (consolidateAfter is 1m).
+    local deleted_at deleted_epoch consolidated_at=""
+    deleted_at=$(now_utc)
+    deleted_epoch=$(date -u +%s)
+    log_info "Deleting Job/$RESERVED_OVERFLOW_JOB at $deleted_at and observing the reserved nodes for up to ${RESERVED_CONSOLIDATION_WATCH}s..."
+    kubectl delete -f kueue-job-reserved-overflow.yaml --ignore-not-found=true --wait=false
+    while [ $(( $(date -u +%s) - deleted_epoch )) -lt $RESERVED_CONSOLIDATION_WATCH ]; do
+        observe_state "$RESERVED_OVERFLOW_JOB" "$RESERVED_SELECTOR"
+        track_overflow "$wl"
+        if [ -z "$(kubectl get nodeclaims -l "$RESERVED_SELECTOR" --no-headers 2>/dev/null)" ]; then
+            consolidated_at=$(now_utc)
+            break
+        fi
+        sleep 5
+    done
+    if [ -n "$consolidated_at" ]; then
+        log_test "OBSERVED: Karpenter removed every reserved NodeClaim by $consolidated_at, $(( $(date -u +%s) - deleted_epoch ))s after the Job was deleted"
+    elif [ -n "$OVERFLOW_DELETING" ]; then
+        log_test "OBSERVED: Karpenter started deleting reserved NodeClaim(s)$OVERFLOW_DELETING within ${RESERVED_CONSOLIDATION_WATCH}s of the Job deletion"
+    else
+        log_warn "OBSERVED: Karpenter did not consolidate the empty reserved nodes within ${RESERVED_CONSOLIDATION_WATCH}s of the Job deletion"
+    fi
+    print_nodeclaim_timeline "$RESERVED_SELECTOR"
+
+    log_info "Timing: first quota reservation ${quota_at:-unknown}, eviction $evicted_at, second quota reservation ${requeued_at:-none}, Job deleted $deleted_at, NodeClaims gone ${consolidated_at:-no}"
     print_matching_events "$wl|$RESERVED_OVERFLOW_JOB|$RESERVED_NAME|capacitybuffer|CapacityBuffer"
     print_karpenter_logs "$started_at" "$log_pattern${OVERFLOW_BUFFERS:+|$(echo $OVERFLOW_BUFFERS | tr ' ' '|')}"
 
