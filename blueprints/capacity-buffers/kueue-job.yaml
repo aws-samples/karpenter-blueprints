@@ -1,0 +1,32 @@
+# A 2-worker GPU Job submitted to Kueue. It has no nodeSelector or
+# tolerations: the gpu-capacity-buffer ResourceFlavor adds them at admission.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gpu-training
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: gpu-queue
+spec:
+  parallelism: 2
+  completions: 2
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+          command: ["sh", "-c", "nvidia-smi && sleep 60"]
+          resources:
+            # Set requests.nvidia.com/gpu explicitly. Kueue copies this pod
+            # template into the CapacityBuffer, and buffer virtual pods never
+            # go through the API server defaulting that copies limits into
+            # requests (see Scenario 3).
+            requests:
+              cpu: "3500m"
+              memory: "8Gi"
+              nvidia.com/gpu: 1
+            limits:
+              memory: "8Gi"
+              nvidia.com/gpu: 1

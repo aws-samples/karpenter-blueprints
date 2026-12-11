@@ -1,0 +1,77 @@
+# Kueue objects for Scenario 5. Requires Kueue v0.21+ installed with
+# enableAlphaAPIs=true and the CapacityBufferACC feature gate enabled.
+#
+# The ResourceFlavor carries the GPU NodePool's label and toleration, so Jobs
+# submitted to the queue don't need their own nodeSelector or tolerations.
+# Kueue copies them into the Job's Pods and into the PodTemplate of the
+# CapacityBuffer it creates, which is how Karpenter knows which NodePool
+# should host the buffer.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: gpu-capacity-buffer
+spec:
+  nodeLabels:
+    intent: gpu-capacity-buffer
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+---
+# Quota is a budget, not capacity. The cluster can have zero GPU nodes while
+# this queue still has quota for 4 GPUs.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: gpu-cluster-queue
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: gpu-capacity-buffer
+          resources:
+            - name: "cpu"
+              nominalQuota: 32
+            - name: "memory"
+              nominalQuota: 128Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 4
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: gpu-capacity-check
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  namespace: default
+  name: gpu-queue
+spec:
+  clusterQueue: gpu-cluster-queue
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: gpu-capacity-check
+spec:
+  controllerName: kueue.x-k8s.io/capacity-buffer
+  parameters:
+    apiGroup: kueue.x-k8s.io
+    kind: CapacityBufferConfig
+    name: gpu-capacity-config
+---
+# Only PodSets that request nvidia.com/gpu get a CapacityBuffer. timeoutSeconds
+# covers GPU instance launch plus driver and device plugin startup. If the
+# capacity doesn't arrive in time, Kueue releases the quota and requeues the
+# Workload with exponential backoff.
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: gpu-capacity-config
+spec:
+  managedResources:
+    - nvidia.com/gpu
+  timeoutSeconds: 600
+  retryStrategy:
+    backoffBaseSeconds: 60
+    backoffMaxSeconds: 1800

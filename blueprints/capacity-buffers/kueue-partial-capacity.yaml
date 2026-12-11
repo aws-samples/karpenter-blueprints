@@ -1,0 +1,118 @@
+# Objects for the partial-capacity part of Scenario 5. Apply gpu-nodepool.yaml
+# first: this NodePool reuses its gpu-capacity-buffer EC2NodeClass.
+#
+# The NodePool's limits allow 1 GPU in total, and the Job in
+# kueue-job-partial.yaml asks for 2 workers with 1 GPU each. Karpenter can
+# launch a node for one worker but not for the other, so the buffer never
+# reports FitsExistingCapacity and Kueue never admits the Job. These objects
+# use their own names and node label, so they don't change the queue and
+# NodePool that Scenarios 3 and 5 use.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-capacity-buffer-capped
+spec:
+  # The cap that makes the capacity partial. Karpenter doesn't launch a
+  # NodeClaim that would take the NodePool over 1 GPU.
+  limits:
+    nvidia.com/gpu: 1
+  template:
+    metadata:
+      labels:
+        intent: gpu-capacity-buffer-capped
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        name: gpu-capacity-buffer
+        kind: EC2NodeClass
+      # Single-GPU g instances only, so the one node this test pays for is a
+      # small one.
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand", "spot"]
+        - key: karpenter.k8s.aws/instance-category
+          operator: In
+          values: ["g"]
+        - key: karpenter.k8s.aws/instance-gpu-count
+          operator: In
+          values: ["1"]
+        - key: karpenter.k8s.aws/instance-gpu-manufacturer
+          operator: In
+          values: ["nvidia"]
+      taints:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+      expireAfter: 720h
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: gpu-capacity-buffer-capped
+spec:
+  nodeLabels:
+    intent: gpu-capacity-buffer-capped
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+---
+# The quota covers the whole Job (2 GPUs), so quota never blocks it. Only the
+# capacity check does.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: gpu-capped-cluster-queue
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: gpu-capacity-buffer-capped
+          resources:
+            - name: "cpu"
+              nominalQuota: 4
+            - name: "memory"
+              nominalQuota: 16Gi
+            - name: "nvidia.com/gpu"
+              nominalQuota: 2
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: gpu-capped-capacity-check
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  namespace: default
+  name: gpu-capped-queue
+spec:
+  clusterQueue: gpu-capped-cluster-queue
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: gpu-capped-capacity-check
+spec:
+  controllerName: kueue.x-k8s.io/capacity-buffer
+  parameters:
+    apiGroup: kueue.x-k8s.io
+    kind: CapacityBufferConfig
+    name: gpu-capped-capacity-config
+---
+# A short timeout and backoff keep the demonstration to a few minutes. Kueue
+# measures timeoutSeconds from the quota reservation. In production, size it
+# to your GPU node launch and startup time, as kueue-setup.yaml does.
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: gpu-capped-capacity-config
+spec:
+  managedResources:
+    - nvidia.com/gpu
+  timeoutSeconds: 120
+  retryStrategy:
+    backoffBaseSeconds: 30
+    backoffMaxSeconds: 300
