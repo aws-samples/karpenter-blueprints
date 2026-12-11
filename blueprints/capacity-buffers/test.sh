@@ -8,7 +8,8 @@
 # - karpenter-crd chart at v1.14.0+ (ships the CapacityBuffer CRD)
 # - Environment variables set: CLUSTER_NAME, KARPENTER_NODE_IAM_ROLE_NAME
 # - Scenario 5 only: Kueue v0.21+ with enableAlphaAPIs=true and the
-#   CapacityBufferACC feature gate (skipped in 'all' when Kueue is missing).
+#   CapacityBufferACC feature gate (skipped in 'all' when Kueue is missing),
+#   and Karpenter v1.15.0+.
 #   The same applies to scenario5-partial, scenario5-baseline,
 #   scenario5-reserved, and scenario5-reserved-overflow.
 # - scenario5-reserved and scenario5-reserved-overflow only: the aws CLI, and
