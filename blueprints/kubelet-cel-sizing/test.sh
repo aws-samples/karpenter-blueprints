@@ -118,6 +118,20 @@ wait_for_node() {
     return 1
 }
 
+# Karpenter's default kubeReserved.cpu (not set in the EC2NodeClass): 6% of the first core,
+# 1% of the second, 0.5% of cores 3-4 and 0.25% of the rest, in millicores
+default_kube_reserved_cpu() {
+    local milli=$(( $1 * 1000 )) total=0 start end pct_num pct_den r tier
+    for tier in "0 1000 6 100" "1000 2000 1 100" "2000 4000 5 1000" "4000 2147483648 25 10000"; do
+        read -r start end pct_num pct_den <<< "$tier"
+        [ "$milli" -lt "$start" ] && continue
+        r=$(( end - start ))
+        [ "$milli" -lt "$end" ] && r=$(( milli - start ))
+        total=$(( total + r * pct_num / pct_den ))
+    done
+    echo "$total"
+}
+
 round_up() { echo $(( ($1 + $2 - 1) / $2 * $2 )); }
 max() { if [ "$1" -gt "$2" ]; then echo "$1"; else echo "$2"; fi; }
 
@@ -140,7 +154,8 @@ mem_to_ki() {
 
 # Checks one node against the values the EC2NodeClass expressions should resolve to.
 # Mirrors the expressions in kubelet-cel-sizing.yaml, including Karpenter's rounding
-# (cpu up to 10m, memory up to 16Mi).
+# (cpu up to 10m, memory up to 16Mi). kubeReserved.cpu is not an expression, so it's
+# Karpenter's default.
 verify_node() {
     local node=$1
     local failed=0
@@ -156,7 +171,7 @@ verify_node() {
     if [ "$vcpus" -lt 30 ]; then exp_pods=110; else exp_pods=250; fi
 
     local kube_cpu sys_cpu kube_mem sys_mem
-    kube_cpu=$(round_up $(( 60 + vcpus * 5 )) 10)
+    kube_cpu=$(default_kube_reserved_cpu "$vcpus")
     sys_cpu=$(round_up "$(max 100 $(( vcpus * 10 )))" 10)
     kube_mem=$(round_up $(( 11 * exp_pods + 255 )) 16)
     sys_mem=$(round_up "$(max 100 $(( memory_mib / 64 )))" 16)

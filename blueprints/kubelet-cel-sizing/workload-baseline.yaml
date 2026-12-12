@@ -1,0 +1,64 @@
+---
+# Lands on a 2-vCPU instance from the kubelet-cel-baseline NodePool.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubelet-cel-baseline-small
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubelet-cel-baseline-small
+  template:
+    metadata:
+      labels:
+        app: kubelet-cel-baseline-small
+        blueprint: kubelet-cel-baseline
+    spec:
+      nodeSelector:
+        blueprint: kubelet-cel-baseline
+        karpenter.k8s.aws/instance-cpu: "2"
+      tolerations:
+        - key: blueprint
+          operator: Equal
+          value: kubelet-cel-baseline
+          effect: NoSchedule
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.7
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+---
+# Lands on a 32-vCPU instance from the same NodePool and EC2NodeClass.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubelet-cel-baseline-large
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubelet-cel-baseline-large
+  template:
+    metadata:
+      labels:
+        app: kubelet-cel-baseline-large
+        blueprint: kubelet-cel-baseline
+    spec:
+      nodeSelector:
+        blueprint: kubelet-cel-baseline
+        karpenter.k8s.aws/instance-cpu: "32"
+      tolerations:
+        - key: blueprint
+          operator: Equal
+          value: kubelet-cel-baseline
+          effect: NoSchedule
+      containers:
+        - name: pause
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.7
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi

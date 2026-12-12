@@ -2,17 +2,14 @@
 
 ## Purpose
 
-Kubelet settings like `maxPods`, `kubeReserved`, and `systemReserved` depend on the size of the node. A static value in an `EC2NodeClass` applies to every instance Karpenter launches from it, so it's wrong for some of them: `systemReserved.cpu: 100m` is plenty on a 2-vCPU node and too little on a 32-vCPU one. Teams usually work around this by splitting one NodePool into several, each with its own `EC2NodeClass` and a narrow instance-size range. That trades away the flexibility that makes Karpenter efficient.
+Your cluster uses VPC CNI prefix delegation so nodes can run more pods, and one NodePool covers instance sizes from 2 to 32 vCPUs. Karpenter doesn't know about prefix delegation, so on AL2023 it still caps a 2-vCPU node at 29 pods, and it sizes `kubeReserved.memory` for 29 pods. Setting a static `maxPods: 110` fixes the small nodes but wastes the large ones, which should get 250. A static `kubeReserved.memory` is too small for one end of the range and too large for the other. The usual fix is to split the NodePool by instance size, which gives up Karpenter's flexibility.
 
 Karpenter [v1.15.0](https://github.com/aws/karpenter-provider-aws/releases/tag/v1.15.0) lets `maxPods`, `kubeReserved`, and `systemReserved` take a [CEL](https://cel.dev/) expression instead of a fixed value. Karpenter evaluates the expression for each instance type, uses the result in its scheduling simulation, and writes the same result into the node's kubelet configuration. One `EC2NodeClass` can then cover the full range of instance sizes.
 
-This blueprint uses one `EC2NodeClass` to:
+This blueprint launches the same two instance types (`c6i.large` with 2 vCPUs and `c6i.8xlarge` with 32 vCPUs) from two NodePools and compares them:
 
-- Set `maxPods` to the same limits [EKS managed node groups use with prefix delegation](https://docs.aws.amazon.com/eks/latest/userguide/create-managed-node-group.html) (110 pods below 30 vCPUs, 250 above). The repo's cluster template turns prefix delegation on, but without this setting Karpenter still uses the ENI-limited pod count (29 on a 2-vCPU `.large`).
-- Scale `kubeReserved.memory` with the `maxPods` value resolved for that instance type.
-- Scale `systemReserved` CPU and memory with the instance's vCPUs and memory.
-
-It then launches a 2-vCPU and a 32-vCPU node from the same NodePool and shows how the same expressions resolve on each.
+- **Baseline:** an `EC2NodeClass` with the kubelet settings of this repo's `default` one (a static `systemReserved`, no `maxPods`).
+- **With expressions:** one `EC2NodeClass` that sets `maxPods`, `kubeReserved.memory`, and `systemReserved` with CEL expressions.
 
 > [!NOTE]
 > Kubelet expressions are an **alpha** feature behind the `NodeClassCEL` AWS feature gate. The API may change in future versions.
@@ -34,7 +31,6 @@ It then launches a 2-vCPU and a 32-vCPU node from the same NodePool and shows ho
 helm registry logout public.ecr.aws
 helm upgrade karpenter oci://public.ecr.aws/karpenter/karpenter \
   --namespace karpenter \
-  --version 1.15.1 \
   --reuse-values \
   --set "settings.awsFeatureGates.nodeClassCEL=true"
 ```
@@ -66,13 +62,12 @@ sed -e "s|<<CLUSTER_NAME>>|$CLUSTER_NAME|g" \
     kubelet-cel-sizing.yaml | kubectl apply -f -
 ```
 
-Here's the kubelet section of the `EC2NodeClass`:
+Here's the kubelet section of the `EC2NodeClass`. The formulas are examples, not a reference, so tune them for your workloads:
 
 ```yaml
   kubelet:
     maxPods: "min(vcpus < 30 ? 110 : 250, default_enis * (ips_per_eni - 1) * 16 + 2)"
     kubeReserved:
-      cpu: "60 + vcpus * 5"
       memory: "11 * max_pods + 255"
     systemReserved:
       cpu: "max(100, vcpus * 10)"
@@ -81,7 +76,8 @@ Here's the kubelet section of the `EC2NodeClass`:
 
 - `maxPods` picks 110 or 250 by vCPU count. The `min()` keeps the result within what the instance's ENI prefixes can address (each `/28` prefix holds 16 addresses), so the expression stays safe if you widen the NodePool to instance types with few ENIs.
 - `kubeReserved.memory` is the EKS AMI formula. `max_pods` is the `maxPods` value Karpenter just resolved for this instance type, so memory reserved for the kubelet grows with pod density. This matters on AL2023: when you don't set it, Karpenter sizes the default from the ENI-limited pod count, even if `maxPods` is higher.
-- `kubeReserved.cpu` and `systemReserved` grow with vCPUs and memory, with a floor for small instances.
+- `kubeReserved.cpu` isn't set, so Karpenter's default graduated reservation still applies.
+- `systemReserved` grows with vCPUs and memory, with a floor for small instances.
 
 Expression results are plain numbers. Karpenter adds the unit for you: CPU results are millicores, rounded up to a multiple of `10m`, and memory results are MiB, rounded up to a multiple of `16Mi`. See [Result units and rounding](https://karpenter.sh/docs/concepts/nodeclasses/#dynamic-kubelet-configuration-via-expressions) for the full list of variables, functions, and units.
 
@@ -97,42 +93,54 @@ kubectl get ec2nodeclass kubelet-cel-sizing \
 
 Both `ValidationSucceeded` and `Ready` should be `True`.
 
-Now deploy the sample workload. It runs two single-replica Deployments in the same NodePool. One pins its pod to a 2-vCPU instance and the other to a 32-vCPU instance, using the `karpenter.k8s.aws/instance-cpu` label:
+Now deploy the baseline for comparison, with its own sample workload:
 
 ```sh
+sed -e "s|<<CLUSTER_NAME>>|$CLUSTER_NAME|g" \
+    -e "s|<<KARPENTER_NODE_IAM_ROLE_NAME>>|$KARPENTER_NODE_IAM_ROLE_NAME|g" \
+    baseline.yaml | kubectl apply -f -
+```
+
+Each NodePool has a sample workload with two single-replica Deployments. One pins its pod to a 2-vCPU instance and the other to a 32-vCPU instance, using the `karpenter.k8s.aws/instance-cpu` label:
+
+```sh
+kubectl apply -f workload-baseline.yaml
 kubectl apply -f workload.yaml
 ```
 
 ## Results
 
-Wait for both nodes to become `Ready`:
+Wait for all four nodes to become `Ready`:
 
 ```sh
-kubectl get nodes -l karpenter.sh/nodepool=kubelet-cel-sizing \
-  -L node.kubernetes.io/instance-type,karpenter.k8s.aws/instance-cpu,karpenter.k8s.aws/instance-memory
+kubectl get nodes -l 'karpenter.sh/nodepool in (kubelet-cel-baseline,kubelet-cel-sizing)' \
+  -L karpenter.sh/nodepool,node.kubernetes.io/instance-type
 ```
 
 Then compare the pod capacity and allocatable resources Kubernetes reports for each node:
 
 ```sh
-kubectl get nodes -l karpenter.sh/nodepool=kubelet-cel-sizing \
-  -o custom-columns='NAME:.metadata.name,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,PODS:.status.capacity.pods,CPU:.status.capacity.cpu,ALLOC_CPU:.status.allocatable.cpu,MEM:.status.capacity.memory,ALLOC_MEM:.status.allocatable.memory'
+kubectl get nodes -l 'karpenter.sh/nodepool in (kubelet-cel-baseline,kubelet-cel-sizing)' \
+  -o custom-columns='NODEPOOL:.metadata.labels.karpenter\.sh/nodepool,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,PODS:.status.capacity.pods,CPU:.status.capacity.cpu,ALLOC_CPU:.status.allocatable.cpu,MEM:.status.capacity.memory,ALLOC_MEM:.status.allocatable.memory'
 ```
 
-The expressions resolve to these values. The memory rows assume both nodes are `c`-family instances (4 GiB and 64 GiB). Karpenter picks instance types by price and availability, so if you get an `m` or `r` instance, `systemReserved.memory` will be higher.
+The values below are calculated from Karpenter's formulas for these instance types, not copied from a run, so your exact numbers can differ slightly. `c6i.large` has 3 ENIs with 10 addresses each, and `c6i.8xlarge` has 8 ENIs with 30 addresses each.
 
-| Setting | 2 vCPU, 4 GiB | 32 vCPU, 64 GiB |
-| --- | --- | --- |
-| `maxPods` | `110` | `250` |
-| `kubeReserved.cpu` | `70m` | `220m` |
-| `kubeReserved.memory` | `1472Mi` (1465, rounded up) | `3008Mi` (3005, rounded up) |
-| `systemReserved.cpu` | `100m` | `320m` |
-| `systemReserved.memory` | `112Mi` (100, rounded up) | `1024Mi` |
-| Total reserved CPU (capacity minus allocatable) | `170m` | `540m` |
+| Setting | Baseline, `c6i.large` | With expressions, `c6i.large` | Baseline, `c6i.8xlarge` | With expressions, `c6i.8xlarge` |
+| --- | --- | --- | --- | --- |
+| `maxPods` (the `PODS` column) | `29` | `110` | `234` | `250` |
+| `kubeReserved.memory` | `574Mi` | `1472Mi` (1465, rounded up) | `2829Mi` | `3008Mi` (3005, rounded up) |
+| `kubeReserved.cpu` | `70m` | `70m` | `150m` | `150m` |
+| `systemReserved.cpu` | `100m` | `100m` | `100m` | `320m` |
+| `systemReserved.memory` | `100Mi` | `112Mi` (100, rounded up) | `100Mi` | `1024Mi` |
+| Total reserved CPU (`CPU` minus `ALLOC_CPU`) | `170m` | `170m` | `250m` | `470m` |
 
-`PODS` should match `maxPods`, and `CPU` minus `ALLOC_CPU` should match the total reserved CPU. For memory, the difference between `MEM` and `ALLOC_MEM` is the sum of both reservations plus the kubelet's hard eviction threshold (`100Mi` by default).
+What this shows:
 
-With a single static `EC2NodeClass`, you'd have had to choose one set of values for both nodes, or split the NodePool by instance size.
+- **The small node** can now take 110 pods instead of 29. At 110 pods, the kubelet gets a memory reservation sized for 110 pods rather than 29. Setting only a static `maxPods: 110` would raise the pod limit but leave `kubeReserved.memory` at `574Mi`.
+- **The large node** goes from 234 to the 250 pods EKS allows, and its system reservations grow from the 2-vCPU values to ones that fit a 32-vCPU node. With a static `EC2NodeClass`, you'd have had to choose one set of values for both nodes, or split the NodePool by instance size.
+
+For memory, the difference between `MEM` and `ALLOC_MEM` is the sum of both reservations plus the kubelet's hard eviction threshold (`100Mi` by default).
 
 ### What happens if an expression is wrong
 
@@ -164,7 +172,7 @@ Validation only checks that expressions compile and evaluate. It can't tell you 
 
 `test.sh` runs two scenarios:
 
-- **Scenario 1** applies the blueprint, waits for a 2-vCPU and a 32-vCPU node, and checks each node against the values the expressions should produce: `capacity.pods` matches `maxPods`, reserved CPU (capacity minus allocatable) exactly matches `kubeReserved.cpu + systemReserved.cpu`, and reserved memory is at least `kubeReserved.memory + systemReserved.memory`.
+- **Scenario 1** applies the blueprint, waits for a 2-vCPU and a 32-vCPU node, and checks each node against the values the expressions should produce: `capacity.pods` matches `maxPods`, reserved CPU (capacity minus allocatable) exactly matches Karpenter's default `kubeReserved.cpu` plus `systemReserved.cpu`, and reserved memory is at least `kubeReserved.memory + systemReserved.memory`.
 - **Scenario 2** applies an `EC2NodeClass` with an invalid expression and checks that it reports `KubeletExpressionInvalid` and doesn't become `Ready`. It doesn't launch any nodes.
 
 ```sh
@@ -175,9 +183,9 @@ Validation only checks that expressions compile and evaluate. It can't tell you 
 ## Cleanup
 
 ```sh
-kubectl delete -f workload.yaml
-kubectl delete nodepool kubelet-cel-sizing
-kubectl delete ec2nodeclass kubelet-cel-sizing
+kubectl delete -f workload.yaml -f workload-baseline.yaml
+kubectl delete nodepool kubelet-cel-sizing kubelet-cel-baseline
+kubectl delete ec2nodeclass kubelet-cel-sizing kubelet-cel-baseline
 ```
 
 ## References

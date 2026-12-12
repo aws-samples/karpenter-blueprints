@@ -19,14 +19,16 @@ spec:
   # instead of one static value that is wrong for one of them.
   # Results are unitless: cpu is in millicores (rounded up to 10m) and memory
   # in MiB (rounded up to 16Mi).
+  # The formulas below are examples, not a reference. Tune them for your
+  # workloads. kubeReserved.cpu is left out on purpose, so Karpenter's default
+  # graduated reservation still applies.
   kubelet:
     # Same limits EKS managed node groups use with prefix delegation (enabled
-    # on this repo's cluster): 110 pods below 30 vCPUs, 250 above. min() keeps the value
-    # within what the ENI prefixes can actually address (16 IPs per prefix).
+    # on this repo's cluster): 110 pods below 30 vCPUs, 250 above. min() keeps
+    # the value within what the ENI prefixes can actually address (16 IPs per
+    # prefix).
     maxPods: "min(vcpus < 30 ? 110 : 250, default_enis * (ips_per_eni - 1) * 16 + 2)"
     kubeReserved:
-      # 60m base plus 5m per vCPU.
-      cpu: "60 + vcpus * 5"
       # EKS AMI formula, driven by the maxPods resolved above. Without this,
       # Karpenter's AL2023 default sizes this from the ENI-limited pod count
       # and under-reserves once maxPods is raised.
@@ -58,17 +60,12 @@ spec:
           value: kubelet-cel-sizing
           effect: NoSchedule
       requirements:
-        - key: karpenter.k8s.aws/instance-category
+        # Both ends of the range, pinned so the baseline NodePool in
+        # baseline.yaml launches the same two instance types and the
+        # results are comparable.
+        - key: node.kubernetes.io/instance-type
           operator: In
-          values: ["c", "m", "r"]
-        - key: karpenter.k8s.aws/instance-generation
-          operator: Gt
-          values: ["5"]
-        # The sample workload pins one pod to each end of this range so you
-        # can compare how the same expressions resolve on each size.
-        - key: karpenter.k8s.aws/instance-cpu
-          operator: In
-          values: ["2", "4", "8", "16", "32"]
+          values: ["c6i.large", "c6i.8xlarge"]
         - key: kubernetes.io/arch
           operator: In
           values: ["amd64"]
