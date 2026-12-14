@@ -1,0 +1,50 @@
+# Scenario 2: one ResourceClaim, referenced by every pod of the Deployment.
+# All pods get the same GPU.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: shared-gpu
+spec:
+  devices:
+    requests:
+    - name: gpu
+      exactly:
+        deviceClassName: gpu.nvidia.com
+        count: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shared-gpu-inference
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: shared-gpu-inference
+  template:
+    metadata:
+      labels:
+        app: shared-gpu-inference
+    spec:
+      nodeSelector:
+        karpenter.sh/nodepool: gpu-dra
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+      - key: device-manager
+        operator: Exists
+        effect: NoSchedule
+      resourceClaims:
+      - name: gpu
+        resourceClaimName: shared-gpu
+      containers:
+      - name: model
+        image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+        command: ["/bin/sh", "-c", "nvidia-smi --query-gpu=name,uuid --format=csv,noheader; sleep infinity"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          claims:
+          - name: gpu
