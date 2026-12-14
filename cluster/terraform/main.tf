@@ -69,7 +69,7 @@ module "eks" {
   version = "~> 21.6"
 
   name                                     = local.name
-  kubernetes_version                       = "1.34"
+  kubernetes_version                       = "1.36"
   endpoint_public_access                   = true
   enable_cluster_creator_admin_permissions = true
 
@@ -133,6 +133,18 @@ module "eks" {
     }
   }
 
+  node_security_group_additional_rules = {
+    # Lets the control plane reach Kueue's visibility API (an aggregated APIService)
+    # when the Kueue controller runs on a managed node group node.
+    ingress_cluster_8082_kueue_visibility = {
+      description                   = "Cluster API to node 8082/tcp Kueue visibility API"
+      protocol                      = "tcp"
+      from_port                     = 8082
+      to_port                       = 8082
+      type                          = "ingress"
+      source_cluster_security_group = true
+    }
+  }
   node_security_group_tags = merge(local.tags, {
     # NOTE - if creating multiple security groups with this module, only tag the
     # security group that Karpenter should utilize with the following tag

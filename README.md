@@ -189,7 +189,7 @@ The following table describes the list of resources along with the versions wher
 
 | Resources/Tool  | Version             |
 | --------------- | ------------------- |
-| [Kubernetes](https://kubernetes.io/releases/)      | 1.34                |
+| [Kubernetes](https://kubernetes.io/releases/)      | 1.36                |
 | [Karpenter](https://github.com/aws/karpenter/releases)       | v1.14.0           |
 | [Terraform](https://github.com/hashicorp/terraform/releases)       | v1.14.2            |
 | [AWS EKS](https://github.com/terraform-aws-modules/terraform-aws-eks/releases)  | v21.10.1             |
