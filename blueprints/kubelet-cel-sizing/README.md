@@ -21,7 +21,7 @@ This blueprint launches the same two instance types (`c6i.large` with 2 vCPUs an
 - The `CLUSTER_NAME` and `KARPENTER_NODE_IAM_ROLE_NAME` environment variables set. If you used the repo's Terraform template, see the main [README](../../README.md) for how to export them.
 - The VPC CNI with prefix delegation turned on, if you keep the `maxPods` expression as written. The repo's cluster template already turns it on. Without prefix delegation, nodes don't have enough IP addresses for 110 pods; see [Adapting the expressions](#adapting-the-expressions).
 
-> **EKS Auto Mode is not supported.** Auto Mode's `NodeClass` (`eks.amazonaws.com/v1`) doesn't expose kubelet settings, so this blueprint only applies to self-managed Karpenter.
+> **This blueprint applies to self-managed Karpenter only.**
 
 ## Turn on the NodeClassCEL feature gate
 
@@ -124,7 +124,7 @@ kubectl get nodes -l 'karpenter.sh/nodepool in (kubelet-cel-baseline,kubelet-cel
   -o custom-columns='NODEPOOL:.metadata.labels.karpenter\.sh/nodepool,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,PODS:.status.capacity.pods,CPU:.status.capacity.cpu,ALLOC_CPU:.status.allocatable.cpu,MEM:.status.capacity.memory,ALLOC_MEM:.status.allocatable.memory'
 ```
 
-The values below are calculated from Karpenter's formulas for these instance types, not copied from a run, so your exact numbers can differ slightly. `c6i.large` has 3 ENIs with 10 addresses each, and `c6i.8xlarge` has 8 ENIs with 30 addresses each.
+The values below are for these two instance types. `c6i.large` has 3 ENIs with 10 addresses each, and `c6i.8xlarge` has 8 ENIs with 30 addresses each.
 
 | Setting | Baseline, `c6i.large` | With expressions, `c6i.large` | Baseline, `c6i.8xlarge` | With expressions, `c6i.8xlarge` |
 | --- | --- | --- | --- | --- |
