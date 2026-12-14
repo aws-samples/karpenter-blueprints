@@ -8,17 +8,22 @@ spec:
   nodeSelector:
     karpenter.sh/nodepool: gpu-dra
   tolerations:
-    - key: nvidia.com/gpu
-      operator: Exists
-      effect: NoSchedule
-  restartPolicy: Always
-  containers:
-    - name: gpu-demo
-      image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
-      command: ["/bin/sh", "-c", "nvidia-smi --query-gpu=name,uuid --format=csv,noheader; sleep infinity"]
-      resources:
-        claims:
-        - name: gpu
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  - key: device-manager
+    operator: Exists
+    effect: NoSchedule
   resourceClaims:
-    - name: gpu
-      resourceClaimTemplateName: gpu-a10g
+  - name: gpu
+    resourceClaimTemplateName: gpu-requirements
+  containers:
+  - name: gpu-demo
+    image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+    command: ["/bin/sh", "-c", "nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader; sleep infinity"]
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      claims:
+      - name: gpu

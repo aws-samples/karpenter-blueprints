@@ -1,0 +1,6 @@
+# Added to dra-driver-values.yaml for scenario 3: split each GPU into 4 shares.
+# Keep this in sync with the karpenter.k8s.aws/nvidia-consumable-capacity
+# annotation on the EC2NodeClass.
+consumableShares: "4"
+featureGates:
+  ConsumableShares: true
