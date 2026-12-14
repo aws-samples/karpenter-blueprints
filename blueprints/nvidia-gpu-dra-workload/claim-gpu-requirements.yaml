@@ -1,0 +1,19 @@
+# Scenario 1: describe the GPU you need. Any NVIDIA GPU with CUDA compute
+# capability 8.6 or later (Ampere and newer) and at least 20 GiB of memory.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-requirements
+spec:
+  spec:
+    devices:
+      requests:
+      - name: gpu
+        exactly:
+          deviceClassName: gpu.nvidia.com
+          count: 1
+          selectors:
+          - cel:
+              expression: |-
+                device.attributes["gpu.nvidia.com"].cudaComputeCapability.compareTo(semver("8.6.0")) >= 0 &&
+                device.capacity["gpu.nvidia.com"].memory.compareTo(quantity("20Gi")) >= 0

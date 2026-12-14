@@ -1,0 +1,20 @@
+# Values for the NVIDIA DRA driver chart
+# (oci://registry.k8s.io/dra-driver-nvidia/charts/dra-driver-nvidia-gpu).
+# Required for GPU allocation through gpu.nvidia.com.
+gpuResourcesEnabledOverride: true
+resources:
+  # Karpenter doesn't provision for ComputeDomains.
+  computeDomains:
+    enabled: false
+kubeletPlugin:
+  # Run the driver only on the DRA NodePool's nodes, so it never shares a node
+  # with a device plugin.
+  nodeSelector:
+    device-manager: dra
+  tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  - key: device-manager
+    operator: Exists
+    effect: NoSchedule
