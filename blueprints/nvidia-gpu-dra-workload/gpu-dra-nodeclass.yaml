@@ -1,0 +1,16 @@
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu-dra
+spec:
+  # The AL2023 alias resolves to the NVIDIA AMI for GPU instance types. That AMI
+  # sets the nvidia.com/gpu.present label the NVIDIA DRA driver needs.
+  amiSelectorTerms:
+  - alias: al2023@latest
+  role: "<<KARPENTER_NODE_IAM_ROLE_NAME>>"
+  securityGroupSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: <<CLUSTER_NAME>>
+  subnetSelectorTerms:
+  - tags:
+      karpenter.sh/discovery: <<CLUSTER_NAME>>

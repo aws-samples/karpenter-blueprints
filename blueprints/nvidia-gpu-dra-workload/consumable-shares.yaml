@@ -1,0 +1,50 @@
+# Scenario 3 (self-managed Karpenter only): each pod gets its own claim, and
+# each claim takes one share of a GPU.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: gpu-share
+spec:
+  spec:
+    devices:
+      requests:
+      - name: gpu
+        exactly:
+          deviceClassName: gpu.nvidia.com
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shares-inference
+spec:
+  replicas: 8
+  selector:
+    matchLabels:
+      app: shares-inference
+  template:
+    metadata:
+      labels:
+        app: shares-inference
+    spec:
+      nodeSelector:
+        karpenter.sh/nodepool: gpu-dra
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+      - key: device-manager
+        operator: Exists
+        effect: NoSchedule
+      resourceClaims:
+      - name: gpu
+        resourceClaimTemplateName: gpu-share
+      containers:
+      - name: model
+        image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+        command: ["/bin/sh", "-c", "nvidia-smi --query-gpu=name,uuid --format=csv,noheader; sleep infinity"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          claims:
+          - name: gpu
