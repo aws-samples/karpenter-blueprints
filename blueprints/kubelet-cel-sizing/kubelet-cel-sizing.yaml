@@ -1,0 +1,79 @@
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: kubelet-cel-sizing
+spec:
+  amiSelectorTerms:
+    - alias: al2023@latest
+  role: "<<KARPENTER_NODE_IAM_ROLE_NAME>>"
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: <<CLUSTER_NAME>>
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: <<CLUSTER_NAME>>
+  # Each value below is a CEL expression that Karpenter evaluates per
+  # instance type (Karpenter v1.15+, NodeClassCEL AWS feature gate). One
+  # EC2NodeClass therefore configures a 2-vCPU and a 32-vCPU node correctly,
+  # instead of one static value that is wrong for one of them.
+  # Results are unitless: cpu is in millicores (rounded up to 10m) and memory
+  # in MiB (rounded up to 16Mi).
+  # The formulas below are examples, not a reference. Tune them for your
+  # workloads. kubeReserved.cpu is left out on purpose, so Karpenter's default
+  # graduated reservation still applies.
+  kubelet:
+    # Same limits EKS managed node groups use with prefix delegation (enabled
+    # on this repo's cluster): 110 pods below 30 vCPUs, 250 above. min() keeps
+    # the value within what the ENI prefixes can actually address (16 IPs per
+    # prefix).
+    maxPods: "min(vcpus < 30 ? 110 : 250, default_enis * (ips_per_eni - 1) * 16 + 2)"
+    kubeReserved:
+      # EKS AMI formula, driven by the maxPods resolved above. Without this,
+      # Karpenter's AL2023 default sizes this from the ENI-limited pod count
+      # and under-reserves once maxPods is raised.
+      memory: "11 * max_pods + 255"
+    systemReserved:
+      # 100m floor, 10m per vCPU on larger instances.
+      cpu: "max(100, vcpus * 10)"
+      # 100Mi floor, ~1.5% of instance memory on larger instances.
+      memory: "max(100, memory_mib / 64)"
+  tags:
+    blueprint: kubelet-cel-sizing
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: kubelet-cel-sizing
+spec:
+  template:
+    metadata:
+      labels:
+        blueprint: kubelet-cel-sizing
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: kubelet-cel-sizing
+      taints:
+        - key: blueprint
+          value: kubelet-cel-sizing
+          effect: NoSchedule
+      requirements:
+        # Both ends of the range, pinned so the baseline NodePool in
+        # baseline.yaml launches the same two instance types and the
+        # results are comparable.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["c6i.large", "c6i.8xlarge"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+  limits:
+    cpu: "64"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m

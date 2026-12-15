@@ -1,0 +1,60 @@
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: kubelet-cel-baseline
+spec:
+  amiSelectorTerms:
+    - alias: al2023@latest
+  role: "<<KARPENTER_NODE_IAM_ROLE_NAME>>"
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: <<CLUSTER_NAME>>
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: <<CLUSTER_NAME>>
+  # Baseline for comparison: the kubelet settings of the repo's default
+  # EC2NodeClass (cluster/terraform/karpenter.tf). No maxPods, so Karpenter
+  # uses the ENI-limited pod count even though prefix delegation is on, and
+  # no kubeReserved, so Karpenter sizes memory for that same pod count.
+  kubelet:
+    systemReserved:
+      cpu: 100m
+      memory: 100Mi
+  tags:
+    blueprint: kubelet-cel-baseline
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: kubelet-cel-baseline
+spec:
+  template:
+    metadata:
+      labels:
+        blueprint: kubelet-cel-baseline
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: kubelet-cel-baseline
+      taints:
+        - key: blueprint
+          value: kubelet-cel-baseline
+          effect: NoSchedule
+      requirements:
+        # Same two instance types as the kubelet-cel-sizing NodePool.
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["c6i.large", "c6i.8xlarge"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+  limits:
+    cpu: "64"
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
