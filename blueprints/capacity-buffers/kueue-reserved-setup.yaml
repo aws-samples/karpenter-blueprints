@@ -1,0 +1,77 @@
+# Kueue objects for ./test.sh scenario5-reserved and scenario5-reserved-overflow.
+# They mirror kueue-setup.yaml, on CPU, for the reserved NodePool in
+# reserved-nodepool.yaml. Apply reserved-nodepool.yaml first.
+#
+# Differences from kueue-setup.yaml:
+# - the flavor's label and toleration match reserved-nodepool.yaml
+#   (intent=capacity-buffer-reserved, reserved-training:NoSchedule)
+# - the quota covers cpu and memory only, and is large enough for the
+#   3-worker Job, so quota never blocks either Job
+# - managedResources is cpu instead of nvidia.com/gpu, because the Jobs
+#   request no GPU and Kueue creates a buffer only for PodSets that request
+#   a managed resource
+# - timeoutSeconds and the backoff are short, to keep the runs short. The
+#   backoff is longer than consolidateAfter plus the consolidation delay, so
+#   the overflow test can show what happens to the reserved nodes between
+#   attempts.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: capacity-buffer-reserved
+spec:
+  nodeLabels:
+    intent: capacity-buffer-reserved
+  tolerations:
+    - key: reserved-training
+      operator: Exists
+      effect: NoSchedule
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: reserved-cluster-queue
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory"]
+      flavors:
+        - name: capacity-buffer-reserved
+          resources:
+            - name: "cpu"
+              nominalQuota: 12
+            - name: "memory"
+              nominalQuota: 24Gi
+  admissionChecksStrategy:
+    admissionChecks:
+      - name: reserved-capacity-check
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  namespace: default
+  name: reserved-queue
+spec:
+  clusterQueue: reserved-cluster-queue
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: reserved-capacity-check
+spec:
+  controllerName: kueue.x-k8s.io/capacity-buffer
+  parameters:
+    apiGroup: kueue.x-k8s.io
+    kind: CapacityBufferConfig
+    name: reserved-capacity-config
+---
+apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: reserved-capacity-config
+spec:
+  managedResources:
+    - cpu
+  timeoutSeconds: 180
+  retryStrategy:
+    backoffBaseSeconds: 240
+    backoffMaxSeconds: 960

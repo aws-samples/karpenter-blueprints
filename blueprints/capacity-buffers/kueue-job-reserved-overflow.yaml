@@ -1,0 +1,28 @@
+# The kueue-job-reserved.yaml Job with 3 workers instead of 2. The reservation
+# holds 2 x c7i.xlarge and each worker needs its own node, so the gang is one
+# node larger than the reservation. The reserved-cluster-queue quota covers all
+# 3 workers, so only capacity can block admission.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reserved-training-overflow
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: reserved-queue
+spec:
+  parallelism: 3
+  completions: 3
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+          command: ["sh", "-c", "echo worker started && sleep 60"]
+          resources:
+            requests:
+              cpu: "2500m"
+              memory: "3Gi"
+            limits:
+              memory: "3Gi"

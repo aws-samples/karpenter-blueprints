@@ -1,0 +1,33 @@
+# CPU stand-in for kueue-job.yaml: a 2-worker Job for the reserved-queue in
+# kueue-reserved-setup.yaml. The reservation holds 2 x c7i.xlarge, so the gang
+# fits it with one worker per node.
+#
+# Differences from kueue-job.yaml:
+# - no nvidia.com/gpu request or limit, and the command doesn't run nvidia-smi
+# - cpu 2500m and memory 3Gi, sized so only one worker fits on a c7i.xlarge
+#   (about 3.9 vCPU allocatable), the way one GPU per worker puts one worker
+#   on each single-GPU node
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reserved-training
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: reserved-queue
+spec:
+  parallelism: 2
+  completions: 2
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+          command: ["sh", "-c", "echo worker started && sleep 60"]
+          resources:
+            requests:
+              cpu: "2500m"
+              memory: "3Gi"
+            limits:
+              memory: "3Gi"
