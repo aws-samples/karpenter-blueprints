@@ -19,14 +19,12 @@ spec:
           image: public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
           command: ["sh", "-c", "nvidia-smi && sleep 60"]
           resources:
-            # Set requests.nvidia.com/gpu explicitly. Kueue copies this pod
-            # template into the CapacityBuffer, and buffer virtual pods never
-            # go through the API server defaulting that copies limits into
-            # requests (see Scenario 3).
+            # nvidia.com/gpu only needs a limit. Kubernetes requires one for
+            # extended resources, and Kueue copies limits into missing requests
+            # when it builds the CapacityBuffer's PodTemplate.
             requests:
               cpu: "3500m"
               memory: "8Gi"
-              nvidia.com/gpu: 1
             limits:
               memory: "8Gi"
               nvidia.com/gpu: 1

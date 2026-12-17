@@ -356,7 +356,7 @@ The buffer requests as many chunks as fit within `limits: {nvidia.com/gpu: "2"}`
 <details>
 <summary>Why <code>gpu-podtemplate.yaml</code> sets <code>requests.nvidia.com/gpu</code> explicitly</summary>
 
-Real pods get `requests.nvidia.com/gpu` auto-defaulted from `limits` by API server admission. Buffer virtual pods never go through admission, so that defaulting never happens. Without an explicit `requests.nvidia.com/gpu`, the buffer sees zero GPU demand and `spec.limits` can't calculate a chunk count. Always set it explicitly on a `PodTemplate` used for buffers.
+Real pods get `requests.nvidia.com/gpu` auto-defaulted from `limits` by API server admission. Buffer virtual pods never go through admission, so that defaulting never happens. Without an explicit `requests.nvidia.com/gpu`, the buffer sees zero GPU demand and `spec.limits` can't calculate a chunk count. Always set it explicitly on a `PodTemplate` you write for a buffer. In Scenario 5, Kueue builds the `PodTemplate` and fills in missing requests from limits for you.
 </details>
 
 <details>
@@ -595,13 +595,12 @@ spec:
             requests:
               cpu: "3500m"
               memory: "8Gi"
-              nvidia.com/gpu: 1
             limits:
               nvidia.com/gpu: 1
       ...
 ```
 
-The job sets `requests.nvidia.com/gpu` explicitly for the same reason the Scenario 3 `PodTemplate` does. Kueue copies the job's pod template into the buffer, and buffer virtual pods never go through the API server defaulting that copies limits into requests.
+The job sets `nvidia.com/gpu` only as a limit, which Kubernetes requires for extended resources. Unlike the `PodTemplate` you write yourself in Scenario 3, you don't need to repeat it in `requests`, because Kueue copies limits into missing requests when it builds the buffer's `PodTemplate`.
 
 ```sh
 kubectl apply -f kueue-job.yaml
